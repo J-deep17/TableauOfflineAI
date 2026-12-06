@@ -74,11 +74,33 @@ def norm_str(x: Any) -> str:
 
 
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_NON_ID_ENDINGS = {
+    "paid", "said", "maid", "laid", "raid", "valid", "invalid", "solid",
+    "liquid", "fluid", "acid", "void", "grid", "rapid", "vivid", "humid",
+    "rigid", "timid", "hybrid", "stupid", "morbid", "placid", "candid",
+    "frigid", "orchid", "pyramid", "druid", "eyelid", "torpid", "turgid",
+    "bovid", "rabid", "alkaloid", "android", "asteroid", "humanoid",
+    "paranoid", "polaroid", "steroid", "tabloid", "thyroid", "trapezoid",
+    "mid", "kid", "lid", "bid", "hid", "did", "rid", "skid", "slid",
+    "cupid", "aphid", "monkey", "donkey", "turkey", "whiskey", "jockey",
+    "hockey", "lackey", "episode", "explode", "implode", "decode", "encode",
+    "geocode",
+}
+_COMPACT_KEY_SPLIT = re.compile(r"^([a-z0-9]{2,}?)(ids?|code|key|sku|uid|guid|pk|fk)$")
 
 
 def split_words(text: Any) -> List[str]:
-    """'EmployeeID' -> ['employee','id'];  'Job Position ID' -> ['job','position','id']."""
-    return re.findall(r"[a-z0-9]+", _CAMEL.sub(" ", str(text)).lower())
+    """'EmployeeID' -> ['employee','id'];  'PEAKID' -> ['peak','id'];  'Amount Paid' -> ['amount','paid']."""
+    raw_words = re.findall(r"[a-z0-9]+", _CAMEL.sub(" ", str(text)).lower())
+    out: List[str] = []
+    for w in raw_words:
+        if w not in _NON_ID_ENDINGS:
+            m = _COMPACT_KEY_SPLIT.match(w)
+            if m:
+                out.extend((m.group(1), m.group(2)))
+                continue
+        out.append(w)
+    return out
 
 
 def _sing(w: str) -> str:
@@ -436,6 +458,13 @@ def _semantic(t1: str, c1: str, t2: str, c2: str) -> Tuple[bool, float, str, str
             extra = _extra(core1, core2)
             if extra and _subset(extra, tt2):
                 return True, 0.88, f"Compatible key semantics ('{c2}' in '{t2}' <-> '{c1}')", "fuzzy"
+        # Role-playing / prefixed foreign key: e.g. Flights.[Origin Airport ID] -> Airports.[Airport ID]
+        w1 = [_sing(w) for w in split_words(c1) if _sing(w) not in KEY_TOKENS]
+        w2 = [_sing(w) for w in split_words(c2) if _sing(w) not in KEY_TOKENS]
+        if w1 and len(w2) > len(w1) and all(_tok_eq(a, b) for a, b in zip(w1, w2[-len(w1):])) and _subset(set(w1), tt1):
+            return True, 0.89, f"Role-playing key ('{c2}' references '{t1}'.[{c1}])", "fuzzy"
+        if w2 and len(w1) > len(w2) and all(_tok_eq(a, b) for a, b in zip(w2, w1[-len(w2):])) and _subset(set(w2), tt2):
+            return True, 0.89, f"Role-playing key ('{c1}' references '{t2}'.[{c2}])", "fuzzy"
     return False, 0.0, "No semantic similarity", ""
 
 
@@ -569,6 +598,17 @@ def evaluate_relationship(
     ov = len(v1 & v2)
     if ov == 0:
         return reject("the two columns share no values")
+    # Guard against two unrelated entities both using bare generic 'ID' / 'Key' auto-increment integers
+    if is_key_name(c1) and is_key_name(c2) and not key_core(c1) and not key_core(c2):
+        same_entity = bool(tokenize(t1_name) & tokenize(t2_name))
+        if not same_entity:
+            shared_vals = list(v1 & v2)[:50]
+            seq_digits = sum(1 for v in shared_vals if str(v).isdigit())
+            if shared_vals and seq_digits / len(shared_vals) >= 0.80:
+                return reject(
+                    f"both columns are generic '{c1}'/'{c2}' numeric IDs on different tables "
+                    f"({t1_name} vs {t2_name}) and likely use independent numbering"
+                )
     containment = ov / min(len(v1), len(v2))      # is the smaller key set inside the larger?
     u1, u2 = p1["is_unique"], p2["is_unique"]
     keyed = p1["is_key_name"] and p2["is_key_name"]
@@ -908,13 +948,66 @@ def _detect_all_relationships(tables: Dict[str, pd.DataFrame]) -> Dict[str, Any]
         return x
 
     tree: List[Dict[str, Any]] = []
+    alternative_links: List[Dict[str, Any]] = []
+    chosen_table_pairs: Dict[frozenset, Dict[str, Any]] = {}
     for p in candidate_pairs:
         if p["Confidence"] < 0.50:
             continue
+        pair_key = frozenset((p["Table A"], p["Table B"]))
         a, b = find(p["Table A"]), find(p["Table B"])
         if a != b:
             parent[a] = b
             tree.append(p)
+            chosen_table_pairs[pair_key] = p
+        elif p["Confidence"] >= 0.70 and p.get("_tier", 2) <= 1:
+            if pair_key in chosen_table_pairs:
+                alternative_links.append({
+                    **p,
+                    "Alt Kind": "Role-playing key",
+                    "Alt Note": (
+                        f"{p['Table A']}.[{p['Field A']}] = {p['Table B']}.[{p['Field B']}] is a second key "
+                        f"between these tables. Drag a duplicate copy of the dimension table if filtering by both keys."
+                    ),
+                })
+            else:
+                alternative_links.append({
+                    **p,
+                    "Alt Kind": "Loop omitted",
+                    "Alt Note": (
+                        f"{p['Table A']}.[{p['Field A']}] = {p['Table B']}.[{p['Field B']}] "
+                        f"({p['Confidence']:.0%}) was omitted so the Tableau model stays loop-free (DAG)."
+                    ),
+                })
+
+    # Detect self-referencing / hierarchical columns inside a single table (e.g. Employee ID <-> Manager ID)
+    self_joins: List[Dict[str, Any]] = []
+    for n in work_names:
+        cols_meta = profiles[n]["columns"]
+        pks = [c for c in profiles[n].get("single_pks", []) if cols_meta[c]["is_key_name"]]
+        if not pks:
+            continue
+        pk = pks[0]
+        pk_vals = cols_meta[pk]["values_set"]
+        if len(pk_vals) < 3:
+            continue
+        for c, cp in cols_meta.items():
+            if c == pk or not cp["is_key_name"] or cp["is_unique"] or cp["is_measure"]:
+                continue
+            c_vals = cp["values_set"]
+            if len(c_vals) < 2:
+                continue
+            ov_self = len(pk_vals & c_vals)
+            if ov_self >= 2 and (ov_self / len(c_vals)) >= 0.70:
+                self_joins.append({
+                    "Table": n,
+                    "PK": pk,
+                    "FK": c,
+                    "Overlap": ov_self,
+                    "Note": (
+                        f"{n}.[{c}] references {n}.[{pk}] ({ov_self:,} matching keys). "
+                        "In Tableau, drag a second copy of this table to model parent/child levels without fanning."
+                    ),
+                })
 
     # bridge / junction tables: link >=2 parents, hold no measures and (almost) no attributes
     junction_tables: Dict[str, List[str]] = {}
@@ -982,6 +1075,8 @@ def _detect_all_relationships(tables: Dict[str, pd.DataFrame]) -> Dict[str, Any]
         "union_candidates": union_candidates, "disconnected": disconnected,
         "connected_tables": connected, "junction_tables": junction_tables,
         "redundant_tables": redundant_tables,
+        "alternative_links": alternative_links,
+        "self_joins": self_joins,
         "rejected": near_misses,
     }
 
@@ -1035,7 +1130,9 @@ def _ordered_guide_steps(tree: List[Dict[str, Any]]) -> Tuple[str, List[Dict[str
 
 def generate_tableau_guide(tree: List[Dict[str, Any]], disconnected: Dict[str, str],
                            junction_tables: Optional[Dict[str, List[str]]] = None,
-                           detailed: bool = False) -> str:
+                           detailed: bool = False,
+                           alternative_links: Optional[List[Dict[str, Any]]] = None,
+                           self_joins: Optional[List[Dict[str, Any]]] = None) -> str:
     if not tree and not disconnected:
         return "Only one table loaded. No relationship needed."
 
@@ -1086,6 +1183,16 @@ def generate_tableau_guide(tree: List[Dict[str, Any]], disconnected: Dict[str, s
             lines.append("")
             for jt, parents in junction_tables.items():
                 lines.append(f"Bridge table: {jt} connects {', '.join(parents)}")
+
+        if self_joins:
+            lines.append("")
+            for sj in self_joins[:4]:
+                lines.append(f"Hierarchy / Self-join: {sj['Note']}")
+
+        if alternative_links:
+            lines.append("")
+            for alt in alternative_links[:4]:
+                lines.append(f"{alt['Alt Kind']}: {alt['Alt Note']}")
 
         if disconnected:
             lines.append("")
@@ -1145,6 +1252,20 @@ def generate_tableau_guide(tree: List[Dict[str, Any]], disconnected: Dict[str, s
         lines.append("DETECTED BRIDGE / JUNCTION TABLES:")
         for jt, parents in junction_tables.items():
             lines.append(f"- {jt}: bridge table connecting: {', '.join(parents)}")
+        lines.append("")
+
+    if self_joins:
+        lines.append("-" * 70)
+        lines.append("HIERARCHY / SELF-REFERENCING COLUMNS:")
+        for sj in self_joins:
+            lines.append(f"- {sj['Note']}")
+        lines.append("")
+
+    if alternative_links:
+        lines.append("-" * 70)
+        lines.append("ALTERNATIVE / ROLE-PLAYING KEYS (NOT ADDED TO KEEP MODEL LOOP-FREE):")
+        for alt in alternative_links:
+            lines.append(f"- [{alt['Alt Kind']}] {alt['Alt Note']}")
         lines.append("")
 
     if disconnected:

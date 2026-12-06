@@ -116,9 +116,13 @@ def get_model_analysis(tables):
     return relationship_engine.detect_all_relationships(tables)
 
 
-def guide_text(tree, disconnected=None, junction_tables=None, detailed=False):
+def guide_text(tree, disconnected=None, junction_tables=None, detailed=False,
+               alternative_links=None, self_joins=None):
     """Generate clear, step-by-step instructions for Tableau Data Source canvas."""
-    return relationship_engine.generate_tableau_guide(tree, disconnected or {}, junction_tables, detailed=detailed)
+    return relationship_engine.generate_tableau_guide(
+        tree, disconnected or {}, junction_tables, detailed=detailed,
+        alternative_links=alternative_links, self_joins=self_joins
+    )
 
 
 # --------------------------------------------------------------------------

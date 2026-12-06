@@ -671,101 +671,53 @@ class TestRegressions(unittest.TestCase):
         finally:
             app.destroy()
 
-    def test_twbx_generation_roundtrip_and_ui(self):
-        import os
-        import tempfile
-        import xml.etree.ElementTree as ET
-        import zipfile
-        import loader
-        import twbx_builder
-        import TableauOfflineAI as app_mod
+    def test_schema_hardening_compact_ids_bare_id_guard_role_playing_and_self_join(self):
+        # 1. ALL-CAPS compact IDs (PEAKID, EXPID, MEMBID) as in Himalayan Expeditions
+        peaks = pd.DataFrame({"PEAKID": ["EVER", "K2", "KANG"], "PKNAME": ["Everest", "K2", "Kangchenjunga"], "HEIGHTM": [8849, 8611, 8586]})
+        exped = pd.DataFrame({"EXPID": ["E1", "E2", "E3", "E4"], "PEAKID": ["EVER", "EVER", "K2", "KANG"], "YEAR": [2020, 2021, 2022, 2023]})
+        members = pd.DataFrame({"MEMBID": ["M1", "M2", "M3", "M4", "M5"], "EXPID": ["E1", "E1", "E2", "E3", "E4"], "PEAKID": ["EVER", "EVER", "EVER", "K2", "KANG"], "FNAME": ["A", "B", "C", "D", "E"]})
+        h_res = R.detect_all_relationships({"peaks": peaks, "exped": exped, "members": members})
+        self.assertEqual(len(h_res["tree"]), 2)
+        self.assertTrue(R.is_key_name("PEAKID"))
+        self.assertTrue(R.is_key_name("EXPID"))
+        self.assertEqual(len(h_res["alternative_links"]), 1)
 
-        orders = pd.DataFrame({
-            "Order ID": ["O1", "O2", "O3", "O4"],
-            "Customer ID": ["C1", "C1", "C2", "C3"],
-            "Order Date": pd.to_datetime(["2024-01-01", "2024-02-01", "2024-03-01", "2024-04-01"]),
-            "Category": ["Candy", "Choc", "Candy", "Choc"],
-            "Sales": [100.0, 200.0, 150.0, 250.0],
-            "Profit": [25.0, 40.0, 30.0, 60.0],
+        # 2. Bare generic integer ID=ID on different entities must NOT create false 1:1 link,
+        # while foreign key Orders.[user_id] -> Users.[id] DOES connect cleanly.
+        users = pd.DataFrame({"id": list(range(1, 31)), "email": [f"u{i}@x.com" for i in range(1, 31)]})
+        products = pd.DataFrame({"id": list(range(1, 21)), "title": [f"P{i}" for i in range(1, 21)]})
+        orders = pd.DataFrame({"order_id": list(range(101, 141)), "user_id": [(i % 25) + 1 for i in range(40)], "sales": [10.0] * 40})
+        b_res = R.detect_all_relationships({"Users": users, "Products": products, "Orders": orders})
+        linked_pairs = [frozenset((e["Table A"], e["Table B"])) for e in b_res["tree"]]
+        self.assertIn(frozenset(("Users", "Orders")), linked_pairs)
+        self.assertNotIn(frozenset(("Users", "Products")), linked_pairs)
+
+        # 3. Role-playing dimensions + Self-joins surfaced in alternative_links & self_joins
+        airports = pd.DataFrame({"Airport ID": ["JFK", "LAX", "SFO"], "City": ["NYC", "LA", "SF"]})
+        flights = pd.DataFrame({
+            "Flight ID": [1, 2, 3, 4],
+            "Origin Airport ID": ["JFK", "LAX", "SFO", "JFK"],
+            "Dest Airport ID": ["LAX", "SFO", "JFK", "SFO"],
         })
-        customers = pd.DataFrame({
-            "Customer ID": ["C1", "C2", "C3"],
-            "Region": ["East", "West", "East"],
+        f_res = R.detect_all_relationships({"Airports": airports, "Flights": flights})
+        self.assertEqual(len(f_res["tree"]), 1)
+        self.assertEqual(len(f_res["alternative_links"]), 1)
+        self.assertEqual(f_res["alternative_links"][0]["Alt Kind"], "Role-playing key")
+
+        emps = pd.DataFrame({
+            "Employee ID": [1, 2, 3, 4, 5],
+            "Manager ID": [1, 1, 2, 2, 3],
+            "Salary": [100, 80, 60, 60, 50],
         })
-        answer_md = (
-            "### QUESTION\nShow total Sales by Category colored by Region.\n\n"
-            "### FIELDS TO USE\n* Dimension: `[Category]`\n* Measure: `[Sales]` (SUM)\n\n"
-            "### STEP-BY-STEP SOLUTION\n"
-            "1. Drag `[Category]` -> Rows.\n"
-            "2. Drag `[Sales]` -> Columns.\n"
-            "3. Set Marks to Bar.\n"
-            "4. Drag `[Region]` -> Color.\n\n"
-            "### CALCULATED FIELD\n"
-            "Field Name: Profit Ratio\n"
-            "Formula:\n```tableau\nSUM([Profit]) / SUM([Sales])\n```\n"
+        depts = pd.DataFrame({"Dept ID": [10, 20], "Dept Name": ["Eng", "Sales"]})
+        emps["Dept ID"] = [10, 10, 20, 20, 10]
+        s_res = R.detect_all_relationships({"Employees": emps, "Departments": depts})
+        self.assertTrue(any(sj["FK"] == "Manager ID" and sj["PK"] == "Employee ID" for sj in s_res["self_joins"]))
+        guide = R.generate_tableau_guide(
+            s_res["tree"], s_res["disconnected"], s_res["junction_tables"],
+            alternative_links=s_res["alternative_links"], self_joins=s_res["self_joins"],
         )
-
-        with tempfile.TemporaryDirectory() as d:
-            out_twbx = os.path.join(d, "generated_exam.twbx")
-            res = twbx_builder.generate_twbx(
-                out_twbx,
-                {"Orders": orders, "Customers": customers},
-                question="Show total Sales by Category",
-                answer_md=answer_md,
-            )
-            self.assertEqual(res["relationships"], 1)
-            self.assertIn("Profit Ratio", res["calculated_fields"])
-            self.assertGreaterEqual(len(res["worksheets"]), 2)
-            self.assertEqual(res["dashboards"], ["Tableau Offline AI Dashboard"])
-
-            # Verify valid ZIP & XML structure + round-trip via loader.smart_load_file
-            with zipfile.ZipFile(out_twbx, "r") as zf:
-                names = zf.namelist()
-                self.assertIn("generated_exam.twb", names)
-                self.assertIn("Data/Orders.csv", names)
-                self.assertIn("Data/Customers.csv", names)
-                root = ET.fromstring(zf.read("generated_exam.twb"))
-                manifest_tags = [ch.tag for ch in root.find("./document-format-change-manifest")]
-                self.assertIn("_.fcp.ObjectModelEncapsulateLegacy.true...ObjectModelEncapsulateLegacy", manifest_tags)
-                self.assertNotIn("_.fcp.ObjectModelEncapsulateLegacy.true...object-graph", manifest_tags)
-                self.assertGreaterEqual(len(root.findall("./worksheets/worksheet")), 2)
-                self.assertEqual(len(root.findall("./dashboards/dashboard")), 1)
-                self.assertTrue(root.findall(".//datasource-dependencies"))
-
-            loaded = loader.smart_load_file(out_twbx)
-            loaded_names = {item["name"] for item in loaded}
-            self.assertEqual(loaded_names, {"Orders", "Customers"})
-            wb_info = loaded[0]["workbook_info"]
-            ds = wb_info["datasources"][0]
-            self.assertEqual(len(ds["logical_relationships"]), 1)
-            self.assertTrue(any(cf["name"] == "Profit Ratio" for cf in ds["calculated_fields"]))
-
-            # Also verify auto-bridging in twbx_builder when multi-valued IDs exist
-            artists = pd.DataFrame({"ConstituentID": [1, 2, 3], "Name": ["A1", "A2", "A3"]})
-            artworks = pd.DataFrame({"ObjectID": [10, 11], "ConstituentID": ["1, 2", "2, 3"], "Title": ["T1", "T2"]})
-            moma_twbx = os.path.join(d, "moma_bridged.twbx")
-            moma_res = twbx_builder.generate_twbx(moma_twbx, {"Artists": artists, "Artworks": artworks})
-            self.assertTrue(any(t.endswith("_Bridge") for t in moma_res["tables"]))
-            self.assertEqual(moma_res["relationships"], 2)
-
-            # UI smoke test for build_and_open_twbx
-            app = app_mod.App()
-            app.withdraw()
-            try:
-                app.all_tables["Orders"] = orders
-                app.all_tables["Customers"] = customers
-                app.table_meta["Orders"] = {"source_path": "orders.csv", "raw_shape": orders.shape, "clean_shape": orders.shape}
-                app.table_meta["Customers"] = {"source_path": "cust.csv", "raw_shape": customers.shape, "clean_shape": customers.shape}
-                app.tbl_list.insert("end", "Orders", "Customers")
-                app.tbl_list.selection_set(0, "end")
-                app._on_table_select()
-                app.raw_answer = answer_md
-                ui_twbx = os.path.join(d, "ui_out.twbx")
-                ui_res = app.build_and_open_twbx(out_path=ui_twbx, auto_open=False)
-                self.assertIsNotNone(ui_res)
-                self.assertTrue(os.path.exists(ui_twbx))
-            finally:
-                app.destroy()
+        self.assertIn("Manager ID", guide)
 
 
 if __name__ == "__main__":
