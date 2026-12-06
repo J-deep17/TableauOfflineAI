@@ -1,3 +1,25 @@
+## Tableau Offline AI v1.1.0 — Windows Native UI, TWB/TWBX & Exam Engine Upgrade
+
+### What's New in v1.1.0
+
+#### 1. Native Windows Desktop UI & ChatGPT/Claude-Style Exam Assistant
+- **Standard Windows Desktop Styling**: Native Windows `vista` theme, top menu bar (`File`, `Edit`, `View`, `Help`), resizable horizontal splitter (`Dataset Explorer` + workspace tabs), and persistent bottom status bar.
+- **ChatGPT/Claude-Style Prompt Composer**: Fixed bottom message box (`Enter` to send, `Shift+Enter` for newline) with quick follow-up buttons (`Shelf Placement`, `Formula`, `Fix Error`, `Explain`) and clean message blocks.
+- **Interactive Schema Summary Before Solve**: Collapsible summary table in **Exam Assistant** showing detected tables, roles (`Fact`, `Dimension`, `Bridge`, `TWB Schema`), row/column counts, primary/foreign keys, and join cardinality before clicking **Send / Solve** (double-click a table to inspect columns and insert `[Field]` names).
+- **Concise Data Source Drag Guide**: Simplified default **Tableau Data Source Steps** showing base table, drag order, join keys, cardinality, and noodle/type-cast notes (with an optional **Show detailed reasons** toggle).
+
+#### 2. Tableau Workbook (`.twb` / `.twbx`) Support
+- Parses `.twb` XML and `.twbx` packaged archives in `loader.py` to extract data source schemas, physical joins (`INNER`, `LEFT`, `RIGHT`, `FULL`), Tableau 2020.2+ logical relationships (`<object-graph>`), parameters, calculated fields (resolving `[Calculation_...]` references), and embedded CSV/Excel data files.
+- Includes a **Workbook Details...** inspector dialog in the UI and feeds workbook metadata into prompt facts.
+
+#### 3. Exam Engine, Relationship Accuracy & Token Efficiency
+- **Minimal-Token Facts (`engine.py`)**: Never dumps full raw tables into prompts; guarantees schema metadata, column types, and max 3 compact sample rows stay within `facts_budget`, plus Pandas-verified pre-computations for `{FIXED / INCLUDE / EXCLUDE}` LOD expressions, Table Calculations (`RANK`, `RANK_DENSE`, `RUNNING_SUM`, `% of Total`, `Moving Avg`), and Filter Order of Operations.
+- **Strict PK/FK & Join Analysis (`relationship_engine.py`)**: Requires 100% uniqueness for primary keys, exposes `foreign_keys` and directional cardinality (`1:1`, `1:M`, `M:1`, `M:M`), and compares Tableau Logical Relationships (noodles) vs. Physical Joins (`Inner`, `Left`, `Right`, `Full Outer`).
+- **LM Studio Reliability (`llm.py`)**: Normalized `/v1` URLs, standard `logging` error logging, wall-clock timeout watchdog with clean stream cancellation, SSE `error` payload handling, and `<think>...</think>` tag stripping.
+- **Data Cleaning Fixes (`loader.py`)**: Added percentage string parsing (`"15%"` -> `0.15`) and prevented bogus `"Total Sales"` auto-calculation from `Quantity * Cost` or `Rate`.
+
+---
+
 ## 🚀 Tableau Offline AI v1.0.0 — Exam Helper Edition (Windows)
 
 Tableau Offline AI is an offline AI assistant, practical exam guide, and schema relationship builder for Tableau Desktop using local LLMs (LM Studio / Ollama).

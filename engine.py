@@ -44,20 +44,14 @@ def default_selected(names):
     return [n for n in names if not is_doc_file(n)]
 
 
+import relationship_engine
+
+
 # --------------------------------------------------------------------------
 # Key normalisation (so "06103" == 6103 and "ABC " == "abc")
 # --------------------------------------------------------------------------
 def norm_series(s):
-    try:
-        text = s.astype(str).str.strip()
-        out = text.str.lower()
-        num = pd.to_numeric(text, errors="coerce")
-        mask = num.notna() & num.abs().lt(1e15)
-        if mask.any():
-            out.loc[mask] = num[mask].round().astype("int64").astype(str)
-        return out.where(s.notna())
-    except Exception:
-        return s.astype(str).str.strip().str.lower()
+    return relationship_engine.norm_series(s)
 
 
 def is_unique(s):
@@ -80,7 +74,6 @@ def same_family(a, b):
 # --------------------------------------------------------------------------
 # Relationship detection using robust relationship_engine
 # --------------------------------------------------------------------------
-import relationship_engine
 
 
 def detect_pairs(tables):
@@ -123,9 +116,9 @@ def get_model_analysis(tables):
     return relationship_engine.detect_all_relationships(tables)
 
 
-def guide_text(tree, disconnected=None, junction_tables=None):
+def guide_text(tree, disconnected=None, junction_tables=None, detailed=False):
     """Generate clear, step-by-step instructions for Tableau Data Source canvas."""
-    return relationship_engine.generate_tableau_guide(tree, disconnected or {}, junction_tables)
+    return relationship_engine.generate_tableau_guide(tree, disconnected or {}, junction_tables, detailed=detailed)
 
 
 # --------------------------------------------------------------------------
@@ -226,11 +219,12 @@ def build_merged(tables, tree):
 
             if not all(c in od.columns for c in other_cols) or not all(c in merged.columns for c in my_cols):
                 continue
-            # only merge a ONE side (unique key) so the row count never changes
-            if od.duplicated(subset=other_cols).sum() > 0:
+            # only merge a ONE side (unique non-null key) so the row count never changes
+            od_valid = od.dropna(subset=other_cols)
+            if od_valid.duplicated(subset=other_cols).sum() > 0:
                 continue
 
-            right = od.copy()
+            right = od_valid.copy()
             right["__key"] = _join_key(right, other_cols)
             right = right.dropna(subset=["__key"])
             merged["__key"] = _join_key(merged, my_cols)
@@ -299,8 +293,195 @@ def _group_table(df, dims, measures, primary, profit):
     return g
 
 
-def build_facts(tables, tree, question, max_chars=9000):
-    """Exact, compact facts for the prompt. Returns (facts_text, notes)."""
+def _compact_sample_rows(df, max_rows=3, max_cols=8):
+    """Return lightweight sample rows (never full tables) with truncated strings."""
+    if df is None or len(df) == 0:
+        return "  (0 data rows - schema metadata only)"
+    cols = list(df.columns)[:max_cols]
+    lines = []
+    for _, row in df[cols].head(max_rows).iterrows():
+        cells = []
+        for c in cols:
+            v = row[c]
+            s = "null" if pd.isna(v) else str(v).replace("\n", " ").strip()
+            if len(s) > 24:
+                s = s[:21] + "..."
+            cells.append(f"{c}={s}")
+        extra = f" (+{len(df.columns) - max_cols} cols)" if len(df.columns) > max_cols else ""
+        lines.append("  Sample: " + "; ".join(cells) + extra)
+    return "\n".join(lines)
+
+
+def _build_workbook_facts(workbook_infos):
+    """Summarize parsed .twb/.twbx joins, logical relationships, and calculated fields."""
+    if not workbook_infos:
+        return ""
+    lines = []
+    seen = set()
+    for wb in workbook_infos:
+        wb_name = wb.get("workbook_name", "Workbook")
+        if wb_name in seen:
+            continue
+        seen.add(wb_name)
+        lines.append(f"Workbook: {wb_name}")
+        for ds in wb.get("datasources", []):
+            for r in ds.get("logical_relationships", [])[:10]:
+                on_txt = ", ".join(f"[{a}]=[{b}]" for a, b in r.get("on", [])) or "(expr)"
+                lines.append(f"  Logical Relationship (Noodle): {r['left_table']} <-> {r['right_table']} on {on_txt}")
+            for j in ds.get("joins", [])[:10]:
+                on_txt = ", ".join(f"[{a}]=[{b}]" for a, b in j.get("on", [])) or "(clause)"
+                lines.append(f"  Physical {j['join_type']} Join: {j['left_table']} <-> {j['right_table']} on {on_txt}")
+            for cf in ds.get("calculated_fields", [])[:15]:
+                f_one = cf.get("formula", "").replace("\n", " ")
+                lines.append(f"  Existing Calc [{cf['name']}]: {f_one[:120]}")
+    if not lines:
+        return ""
+    return "TABLEAU WORKBOOK METADATA (.twb/.twbx):\n" + "\n".join(lines)
+
+
+def _build_lod_facts(work, fact_df, date_cols, measures, primary, q, qtok):
+    """Compute Pandas-verified multi-level LOD metrics (FIXED / INCLUDE / EXCLUDE)."""
+    lod_words = {
+        "lod", "fixed", "include", "exclude", "cohort", "first", "latest",
+        "repeat", "exceed", "average", "avg", "mean", "share", "proportion",
+    }
+    has_per = bool(re.search(r"\bper\s+[a-z0-9_]+|\beach\s+[a-z0-9_]+", q))
+    if not (qtok & lod_words or has_per) or not primary or len(work) == 0:
+        return ""
+
+    lines = []
+    # Find candidate entity/ID dimensions (e.g. Customer ID, Customer Name, Order ID)
+    entity_cols = []
+    for c in work.columns:
+        if c in measures or c in date_cols:
+            continue
+        nun = work[c].nunique(dropna=True)
+        if 2 <= nun < len(work) and (
+            relationship_engine.is_key_name(c) or (_tokens(c) & qtok)
+        ):
+            # Prioritize columns mentioned in the question
+            score = (2 if (_tokens(c) & qtok) else 0) + (1 if relationship_engine.is_key_name(c) else 0)
+            entity_cols.append((score, nun, c))
+    entity_cols.sort(key=lambda x: (-x[0], x[1]))
+
+    for _sc, nun, ecol in entity_cols[:2]:
+        grp = work.groupby(ecol, dropna=True)[primary].sum().sort_values(ascending=False)
+        if len(grp) < 2:
+            continue
+        lines.append(
+            f"{{ FIXED [{ecol}] : SUM([{primary}]) }} ({len(grp)} groups): "
+            f"AVG of group totals = {grp.mean():.2f}; MEDIAN = {grp.median():.2f}; "
+            f"MAX = {grp.max():.2f} ({grp.index[0]}); MIN = {grp.min():.2f} ({grp.index[-1]})"
+        )
+        top_str = ", ".join(f"{idx}={val:.2f}" for idx, val in grp.head(5).items())
+        lines.append(f"  Top 5 [{ecol}] by SUM([{primary}]): {top_str}")
+
+        # Cohort / First-Order Date LOD if date column and cohort/first/new/repeat words present
+        if date_cols and (qtok & {"cohort", "first", "new", "repeat", "retention", "latest", "last"}):
+            dcol = next((c for c in date_cols if _tokens(c) & qtok), date_cols[0])
+            dt = pd.to_datetime(work[dcol], errors="coerce")
+            if dt.notna().any():
+                first_dt = dt.groupby(work[ecol]).min().dropna()
+                if len(first_dt) >= 2:
+                    yr_counts = first_dt.dt.year.value_counts().sort_index()
+                    yr_str = ", ".join(f"{y}: {cnt}" for y, cnt in yr_counts.items())
+                    lines.append(
+                        f"  {{ FIXED [{ecol}] : MIN([{dcol}]) }} first-activity year counts: {yr_str}"
+                    )
+
+    if not lines:
+        return ""
+    return "LOD MULTI-LEVEL FACTS (exact Pandas FIXED equivalents):\n" + "\n".join(lines)
+
+
+def _build_table_calc_facts(work, relevant, measures, primary, q, qtok):
+    """Compute Pandas-verified Table Calculations: Rank, % of Total, Running Sum, % Diff, Moving Avg."""
+    tc_words = {
+        "running", "cumulative", "ytd", "rank", "dense", "top", "bottom",
+        "percent", "pct", "yoy", "mom", "growth", "difference", "diff",
+        "lookup", "moving", "window", "rolling", "index", "share",
+    }
+    if not (qtok & tc_words or "%" in q) or not relevant or not primary or len(work) == 0:
+        return ""
+
+    dim = relevant[0]
+    g = work.groupby(dim, dropna=False)[primary].sum().reset_index()
+    is_time_dim = any(dim.endswith(sfx) for sfx in (" Year", " Quarter", " Month"))
+    if is_time_dim:
+        g = g.sort_values(dim, ascending=True).reset_index(drop=True)
+    else:
+        g = g.sort_values(primary, ascending=False).reset_index(drop=True)
+
+    tot = g[primary].sum()
+    g["Rank"] = g[primary].rank(method="min", ascending=False).astype(int)
+    g["Dense_Rank"] = g[primary].rank(method="dense", ascending=False).astype(int)
+    g["Pct_of_Total"] = (g[primary] / tot * 100.0) if tot else float("nan")
+    g["Running_Sum"] = g[primary].cumsum()
+    if is_time_dim and len(g) >= 2:
+        prev = g[primary].shift(1)
+        g["Pct_Diff_Prev"] = (g[primary] - prev) / prev.abs().replace(0, float("nan")) * 100.0
+        g["Moving_Avg_3"] = g[primary].rolling(3, min_periods=1).mean()
+
+    if len(g) > 20:
+        body = pd.concat([g.head(12), g.tail(5)])
+        note = f" (showing first 12 and last 5 of {len(g)} rows)"
+    else:
+        body = g
+        note = f" (all {len(g)} rows)"
+    order_desc = "chronological order" if is_time_dim else f"SUM({primary}) desc"
+    return f"TABLE CALCULATION FACTS by [{dim}] ({order_desc}{note}):\n" + _fmt(body)
+
+
+def _build_filter_ooo_facts(work, relevant, dims, measures, primary, profit, q, qtok):
+    """Detect explicit filter values in the question and compute exact filtered Pandas results + Order of Operations."""
+    if not primary or len(work) == 0:
+        return ""
+    # Check if the question names a specific value from a low/medium cardinality dimension
+    matched_filters = []
+    for c, nun in dims:
+        if nun > 80:
+            continue
+        vals = [v for v in work[c].dropna().unique() if len(str(v).strip()) >= 3]
+        for v in vals:
+            vs = str(v).strip()
+            if re.search(rf"\b{re.escape(vs.lower())}\b", q):
+                matched_filters.append((c, v))
+                break
+
+    if not matched_filters and not (qtok & {"context", "order", "operations", "top", "bottom"}):
+        return ""
+
+    lines = []
+    if matched_filters:
+        f_df = work
+        f_desc = []
+        for col, val in matched_filters[:2]:
+            f_df = f_df[f_df[col] == val]
+            f_desc.append(f"[{col}] = '{val}'")
+        if len(f_df) > 0:
+            f_sum = pd.to_numeric(f_df[primary], errors="coerce").sum()
+            lines.append(
+                f"FILTERED CONTEXT ({' AND '.join(f_desc)}): {len(f_df):,} rows; "
+                f"SUM([{primary}]) = {f_sum:.2f} (vs unfiltered {pd.to_numeric(work[primary], errors='coerce').sum():.2f})"
+            )
+            # Show Top 10 on the primary target dimension inside the filtered subset
+            target_dim = next((c for c in relevant if c not in [m[0] for m in matched_filters]), None)
+            if target_dim:
+                fg = _group_table(f_df, [target_dim], measures, primary, profit).head(10)
+                lines.append(f"Top 10 [{target_dim}] INSIDE filtered context ({' AND '.join(f_desc)}):\n" + _fmt(fg))
+
+    if qtok & {"context", "order", "operations", "top", "bottom", "fixed"}:
+        lines.append(
+            "TABLEAU ORDER OF OPERATIONS: Extract Filters -> Data Source Filters -> "
+            "Context Filters -> FIXED LOD / Top N / Conditional Filters / Sets -> "
+            "Dimension Filters -> INCLUDE / EXCLUDE LOD -> Measure Filters -> "
+            "Table Calculations -> Table Calc Filters (Hide)."
+        )
+    return "\n".join(lines)
+
+
+def build_facts(tables, tree, question, max_chars=9000, workbook_infos=None):
+    """Exact, compact facts for the prompt. Never dumps full tables. Returns (facts_text, notes)."""
     notes = []
     # Tableau-style UNION: same-schema tables (Orders + Orders Add-On) are appended, not related.
     union_map = relationship_engine.detect_union_candidates(tables)
@@ -319,17 +500,43 @@ def build_facts(tables, tree, question, max_chars=9000):
     primary = _primary(measures)
     profit = next((m for m in measures if "profit" in m.lower()), None)
 
-    sections = []
+    guaranteed_sections = []
+    agg_sections = []
 
-    # 0. model summary
-    sections.append(
-        "MODEL: fact table = %s (%d rows). Related: %s.%s"
+    # 0. Model summary + Schema + lightweight sample rows (NEVER truncated by max_chars)
+    rel_summary = []
+    for e in tree:
+        if e.get("is_composite"):
+            on_txt = " & ".join(f"[{a}]=[{b}]" for a, b in zip(e.get("Fields A", []), e.get("Fields B", [])))
+        else:
+            on_txt = f"[{e.get('Field A')}]=[{e.get('Field B')}]"
+        rel_summary.append(f"{e['Table A']} <-> {e['Table B']} ({e.get('Directional Cardinality', e.get('Cardinality'))}, {on_txt})")
+
+    guaranteed_sections.append(
+        "MODEL: fact table = %s (%d rows). Related: %s.%s%s"
         % (fact_name, len(fact_df), ", ".join(order[1:]) or "none",
+           (" Joins: " + "; ".join(rel_summary) + ".") if rel_summary else "",
            (" Unioned into a table: " + ", ".join(f"{m} -> {t}" for m, t in union_map.items()) + ".") if union_map else "")
     )
 
+    schema_lines = []
+    for tname, tdf in tables.items():
+        cols = ", ".join(f"[{c}] ({_ttype(tdf[c])})" for c in tdf.columns)
+        schema_lines.append(f"{tname} ({len(tdf):,} rows, {len(tdf.columns)} cols): {cols}")
+        schema_lines.append(_compact_sample_rows(tdf, max_rows=3, max_cols=8))
+    guaranteed_sections.append("TABLES, FIELDS & SAMPLE ROWS (exact column names; max 3 sample rows):\n" + "\n".join(schema_lines))
+
+    wb_sec = _build_workbook_facts(workbook_infos)
+    if wb_sec:
+        guaranteed_sections.append(wb_sec)
+
+    # If schema-only (.twb without data rows), return schema + workbook metadata cleanly
+    if len(merged) == 0:
+        notes.append("Schema-only workbook metadata loaded (0 data rows).")
+        return "\n\n".join(guaranteed_sections), notes
+
     # 1. grand totals (exact)
-    tot_lines = [f"Rows: {len(merged)}"]
+    tot_lines = [f"Rows: {len(merged):,}"]
     for m in measures:
         s = pd.to_numeric(merged[m], errors="coerce")
         tot_lines.append(f"SUM({m}) = {s.sum():.2f}; AVG({m}) = {s.mean():.4f}; MIN = {s.min():.2f}; MAX = {s.max():.2f}")
@@ -342,7 +549,7 @@ def build_facts(tables, tree, question, max_chars=9000):
         if (relationship_engine.is_key_name(c) or relationship_engine.tokenize(c) & {"name", "city", "state", "country", "region", "division", "mode"}) \
                 and not pd.api.types.is_float_dtype(fact_df[c]):
             tot_lines.append(f"COUNTD({c}) = {fact_df[c].nunique(dropna=True)}")
-    sections.append("GRAND TOTALS (exact):\n" + "\n".join(tot_lines[:40]))
+    agg_sections.append("GRAND TOTALS (exact):\n" + "\n".join(tot_lines[:40]))
 
     # 2. dimension candidates in merged model
     date_cols = [c for c in merged.columns if _is_date_series(merged[c])]
@@ -385,7 +592,6 @@ def build_facts(tables, tree, question, max_chars=9000):
             continue
         if ctoks & qtok:
             relevant.append(c)
-    # id-like dims only if explicitly asked (e.g. "by customer id")
     if not relevant:
         small = [c for c, nun in dims if nun <= 12 and c not in derived]
         relevant = small[:3]
@@ -393,24 +599,37 @@ def build_facts(tables, tree, question, max_chars=9000):
             notes.append("No dimension named in question; showing small dimensions: " + ", ".join(relevant))
 
     relevant = relevant[:4]
-    # single-dimension tables
+    # single-dimension aggregated tables (compact cap to keep local tokens minimal)
     for c in relevant:
         g = _group_table(work, [c], measures, primary, profit)
         n = len(g)
-        if n > 50:
-            body = pd.concat([g.head(40), g.tail(10)])
-            label = f"BY {c} (exact; top 40 and bottom 10 of {n} groups, sorted by {primary or 'Rows'} desc)"
+        if n > 25:
+            body = pd.concat([g.head(20), g.tail(5)])
+            label = f"BY {c} (exact; top 20 and bottom 5 of {n} groups, sorted by {primary or 'Rows'} desc)"
         else:
             body = g
             label = f"BY {c} (exact; all {n} groups, sorted by {primary or 'Rows'} desc)"
-        sections.append(label + ":\n" + _fmt(body))
+        agg_sections.append(label + ":\n" + _fmt(body))
 
-    # two-dimension cross table when exactly two are asked
+    # two-dimension cross table when two or more are asked
     if len(relevant) >= 2:
         a, b = relevant[0], relevant[1]
-        if work[a].nunique() * work[b].nunique() <= 120:
+        if work[a].nunique() * work[b].nunique() <= 60:
             g2 = _group_table(work, [a, b], measures, primary, profit)
-            sections.append(f"BY {a} x {b} (exact):\n" + _fmt(g2))
+            agg_sections.append(f"BY {a} x {b} (exact):\n" + _fmt(g2))
+
+    # 2b. LOD multi-level facts, Table Calculations, and Filter Order of Operations
+    lod_sec = _build_lod_facts(work, fact_df, date_cols, measures, primary, q, qtok)
+    if lod_sec:
+        agg_sections.append(lod_sec)
+
+    tc_sec = _build_table_calc_facts(work, relevant, measures, primary, q, qtok)
+    if tc_sec:
+        agg_sections.append(tc_sec)
+
+    ooo_sec = _build_filter_ooo_facts(work, relevant, dims, measures, primary, profit, q, qtok)
+    if ooo_sec:
+        agg_sections.append(ooo_sec)
 
     # 3. targets vs actual - joined through the detected relationship (incl. composite keys)
     for tname, tdf in tables.items():
@@ -436,28 +655,15 @@ def build_facts(tables, tree, question, max_chars=9000):
         for tc in tcols:
             cmp_[f"{primary}/{tc} %"] = cmp_[f"Actual {primary}"] / cmp_[tc].replace(0, float("nan")) * 100
             cmp_[f"Gap ({primary}-{tc})"] = cmp_[f"Actual {primary}"] - cmp_[tc]
-        sections.append(f"ACTUAL vs TARGET from {tname} joined on {' & '.join(t_cols)} (exact):\n" + _fmt(cmp_))
+        agg_sections.append(f"ACTUAL vs TARGET from {tname} joined on {' & '.join(t_cols)} (exact):\n" + _fmt(cmp_))
 
-    # 4. small reference tables in full
-    for tname, tdf in tables.items():
-        if tname == fact_name:
-            continue
-        if len(tdf) <= 20 and len(tdf.columns) <= 8:
-            sections.append(f"TABLE {tname} (all {len(tdf)} rows):\n" + _fmt(tdf))
-
-    # 5. columns + 3 sample rows of every table (names are exact, use them in steps)
-    schema_lines = []
-    for tname, tdf in tables.items():
-        cols = ", ".join(f"[{c}] ({_ttype(tdf[c])})" for c in tdf.columns)
-        schema_lines.append(f"{tname} ({len(tdf)} rows): {cols}")
-    sections.append("TABLES AND FIELDS (use these exact names):\n" + "\n".join(schema_lines))
-
-    text = ""
-    for sec in sections:
+    # Assemble guaranteed schema/model sections first so schema is NEVER dropped
+    text = "\n\n".join(guaranteed_sections)
+    for sec in agg_sections:
         if len(text) + len(sec) + 2 > max_chars:
-            notes.append("Some facts were cut to fit the size limit; raise it in the sidebar if the model needs more.")
+            notes.append("Some aggregated tables were cut to fit the size limit; raise it in Settings if needed.")
             continue
-        text += sec + "\n\n"
+        text += "\n\n" + sec
     return text.strip(), notes
 
 
@@ -470,6 +676,92 @@ def _ttype(s):
             return "Dimension (ID/numeric)"
         return "Measure (number)"
     return "Dimension (text)"
+
+
+def build_schema_summary_rows(tables, analysis=None, table_meta=None):
+    """Build structured rows for the UI schema summary view before clicking Solve."""
+    if not tables:
+        return []
+    analysis = analysis or {}
+    table_meta = table_meta or {}
+    tree = analysis.get("tree", [])
+    profiles = analysis.get("profiles", {})
+    union_cand = analysis.get("union_candidates", {})
+    junction_tables = analysis.get("junction_tables", {})
+    fact_name = pick_fact(tables, tree) if len(tables) > 1 else next(iter(tables))
+
+    rows = []
+    for name, df in tables.items():
+        prof = profiles.get(name) or relationship_engine.profile_table(name, df)
+        meta = table_meta.get(name, {})
+        is_schema_only = bool(meta.get("is_schema_only")) or (len(df) == 0 and len(df.columns) > 0)
+
+        if name in union_cand:
+            role = f"Union -> {union_cand[name]}"
+        elif name in junction_tables:
+            role = "Bridge"
+        elif is_schema_only:
+            role = "TWB Schema"
+        elif name == fact_name and len(tables) > 1:
+            role = "Fact"
+        elif len(tables) > 1:
+            role = "Dimension"
+        else:
+            role = "Single Table"
+
+        pks = prof.get("primary_keys", [])
+        fks = prof.get("foreign_keys", [])
+        key_parts = []
+        if pks:
+            key_parts.append("PK: " + ", ".join(pks[:2]))
+        if fks:
+            key_parts.append("FK: " + ", ".join(fks[:2]))
+        keys_str = " | ".join(key_parts) if key_parts else "—"
+
+        joins_for_tbl = []
+        for e in tree:
+            if e["Table A"] == name:
+                fa = " & ".join(e.get("Fields A", [e.get("Field A", "")]))
+                fb = " & ".join(e.get("Fields B", [e.get("Field B", "")]))
+                dcard = e.get("Directional Cardinality") or e.get("Cardinality", "")
+                joins_for_tbl.append(f"→ {e['Table B']} ([{fa}]=[{fb}], {dcard})")
+            elif e["Table B"] == name:
+                fa = " & ".join(e.get("Fields A", [e.get("Field A", "")]))
+                fb = " & ".join(e.get("Fields B", [e.get("Field B", "")]))
+                dcard = e.get("Directional Cardinality") or e.get("Cardinality", "")
+                if dcard == "1:M":
+                    dcard = "M:1"
+                elif dcard == "M:1":
+                    dcard = "1:M"
+                joins_for_tbl.append(f"→ {e['Table A']} ([{fb}]=[{fa}], {dcard})")
+
+        # Include explicit .twb/.twbx joins/relationships if no data-based joins exist
+        wb = meta.get("workbook_info")
+        if not joins_for_tbl and wb:
+            for ds in wb.get("datasources", []):
+                for r in ds.get("logical_relationships", []):
+                    if name in (r["left_table"], r["right_table"]):
+                        other = r["right_table"] if r["left_table"] == name else r["left_table"]
+                        on_txt = ", ".join(f"[{a}]=[{b}]" for a, b in r.get("on", []))
+                        joins_for_tbl.append(f"→ {other} ({on_txt}, TWB Logical)")
+                for j in ds.get("joins", []):
+                    if name in (j["left_table"], j["right_table"]):
+                        other = j["right_table"] if j["left_table"] == name else j["left_table"]
+                        on_txt = ", ".join(f"[{a}]=[{b}]" for a, b in j.get("on", []))
+                        joins_for_tbl.append(f"→ {other} ({on_txt}, TWB {j['join_type']} Join)")
+
+        join_str = "; ".join(joins_for_tbl) if joins_for_tbl else ("No join needed" if len(tables) == 1 else "Disconnected")
+        row_disp = f"{len(df):,}" if not is_schema_only else "0 (Schema)"
+        rows.append({
+            "table": name,
+            "role": role,
+            "rows": len(df),
+            "rows_display": row_disp,
+            "cols": len(df.columns),
+            "keys": keys_str,
+            "joins": join_str,
+        })
+    return rows
 
 
 # --------------------------------------------------------------------------

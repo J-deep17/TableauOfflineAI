@@ -2,14 +2,19 @@
 
 Handles:
 1. Multi-sheet Excel files (.xlsx, .xlsm, .xls): Reads every sheet as its own table.
-2. Header detection: Finds real headers below title rows (e.g., 'SuperStore Report 1-1-2019')
+2. Tableau Workbooks (.twb, .twbx): Extracts data source schemas, physical joins,
+   logical relationships, calculated fields, parameters, and embedded CSV/Excel data.
+3. Header detection: Finds real headers below title rows (e.g., 'SuperStore Report 1-1-2019')
    and skips banner, blank, and metadata rows.
-3. Data cleaning: Drops empty rows/columns, removes summary/total rows at the bottom,
-   cleans column names (no 'Unnamed: X', no duplicate names), and parses numeric currency formats.
-4. Detailed audit reporting: Records exactly what changed for each table.
+4. Data cleaning: Drops empty rows/columns, removes summary/total rows at the bottom,
+   cleans column names (no 'Unnamed: X', no duplicate names), and parses numeric currency/percent formats.
+5. Detailed audit reporting: Records exactly what changed for each table.
 """
 import os
 import re
+import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -49,7 +54,9 @@ def _is_number_like(val: Any) -> bool:
     s = str(val).strip()
     if not s:
         return False
-    # Clean currency/thousands formatting
+    # Clean currency/thousands/percent formatting
+    if s.endswith("%"):
+        s = s[:-1].strip()
     s = re.sub(r"[\$,€£¥₹\s]", "", s)
     if s.startswith("(") and s.endswith(")"):
         s = "-" + s[1:-1]
@@ -66,6 +73,10 @@ def _to_clean_number(val: Any) -> Any:
     s = str(val).strip()
     if not s:
         return None
+    is_pct = False
+    if s.endswith("%"):
+        is_pct = True
+        s = s[:-1].strip()
     is_neg = False
     if s.startswith("(") and s.endswith(")"):
         is_neg = True
@@ -73,7 +84,9 @@ def _to_clean_number(val: Any) -> Any:
     s = re.sub(r"[\$,€£¥₹\s]", "", s)
     try:
         n = float(s)
-        return -n if is_neg else n
+        if is_neg:
+            n = -n
+        return n / 100.0 if is_pct else n
     except ValueError:
         return val
 
@@ -311,7 +324,7 @@ def clean_dataframe(
     )
     if not has_sales_col:
         qty_col = next((c for c in data_df.columns if pd.api.types.is_numeric_dtype(data_df[c]) and re.search(r"\b(qty|quantity|units|unit_count)\b", re.sub(r"[^a-z0-9]", " ", str(c).lower()))), None)
-        price_col = next((c for c in data_df.columns if pd.api.types.is_numeric_dtype(data_df[c]) and re.search(r"\b(unit_price|price|rate|cost)\b", re.sub(r"[^a-z0-9]", " ", str(c).lower()))), None)
+        price_col = next((c for c in data_df.columns if pd.api.types.is_numeric_dtype(data_df[c]) and re.search(r"\b(unit_price|unit price|price|selling_price)\b", re.sub(r"[^a-z0-9]", " ", str(c).lower()))), None)
         if qty_col and price_col and qty_col != price_col:
             data_df["Total Sales"] = (data_df[qty_col].fillna(0) * data_df[price_col].fillna(0)).round(2)
             log.append(f"Auto-calculated 'Total Sales' from '{qty_col}' * '{price_col}' for accurate financial analysis.")
@@ -319,6 +332,304 @@ def clean_dataframe(
     final_rows, final_cols_count = data_df.shape
     log.append(f"Result: {final_rows:,} rows and {final_cols_count} columns ready.")
     return data_df.reset_index(drop=True), log
+
+
+# --------------------------------------------------------------------------
+# Tableau Workbook (.twb / .twbx) XML Parser
+# --------------------------------------------------------------------------
+def _strip_brackets(name: str) -> str:
+    s = (name or "").strip()
+    if s.startswith("[") and s.endswith("]"):
+        s = s[1:-1]
+    return s.strip()
+
+
+def _clean_tableau_table_name(raw: str) -> str:
+    s = _strip_brackets(raw)
+    if s.endswith("$"):
+        s = s[:-1]
+    # Remove trailing #csv / #txt / schema prefixes like [dbo].[Orders]
+    if "].[" in raw:
+        s = raw.split("].[")[-1].strip("[]$")
+    s = re.sub(r"#(csv|txt|xlsx)$", "", s, flags=re.IGNORECASE)
+    return s.strip()
+
+
+def _extract_join_pairs(expr_elem: Optional[ET.Element]) -> List[Tuple[str, str]]:
+    """Extract (left_field, right_field) pairs from a Tableau join/relationship <expression> tree."""
+    if expr_elem is None:
+        return []
+    pairs: List[Tuple[str, str]] = []
+    op = (expr_elem.attrib.get("op") or "").strip()
+    children = [c for c in expr_elem if c.tag.endswith("expression")]
+    if op == "=" and len(children) >= 2:
+        lhs = (children[0].attrib.get("op") or "").strip()
+        rhs = (children[1].attrib.get("op") or "").strip()
+        if lhs and rhs:
+            pairs.append((lhs, rhs))
+    else:
+        for ch in children:
+            pairs.extend(_extract_join_pairs(ch))
+    return pairs
+
+
+def _collect_relation_tables(rel_elem: Optional[ET.Element]) -> List[str]:
+    if rel_elem is None:
+        return []
+    rtype = (rel_elem.attrib.get("type") or "").lower()
+    if rtype == "table":
+        t = rel_elem.attrib.get("name") or rel_elem.attrib.get("table") or ""
+        cleaned = _clean_tableau_table_name(t)
+        return [cleaned] if cleaned else []
+    names: List[str] = []
+    for ch in rel_elem:
+        if ch.tag.endswith("relation"):
+            names.extend(_collect_relation_tables(ch))
+    return names
+
+
+def _walk_physical_joins(rel_elem: Optional[ET.Element], joins: List[Dict[str, Any]], unions: List[Dict[str, Any]]) -> None:
+    if rel_elem is None:
+        return
+    rtype = (rel_elem.attrib.get("type") or "").lower()
+    child_rels = [ch for ch in rel_elem if ch.tag.endswith("relation")]
+
+    if rtype == "join" and len(child_rels) >= 2:
+        join_type = (rel_elem.attrib.get("join") or "inner").upper()
+        left_tables = _collect_relation_tables(child_rels[0])
+        right_tables = _collect_relation_tables(child_rels[1])
+        clause = next((ch for ch in rel_elem if ch.tag.endswith("clause")), None)
+        on_pairs: List[Tuple[str, str]] = []
+        if clause is not None:
+            for expr in clause:
+                if expr.tag.endswith("expression"):
+                    on_pairs.extend(_extract_join_pairs(expr))
+        joins.append({
+            "model": "Physical Join",
+            "join_type": join_type,
+            "left_table": left_tables[-1] if left_tables else "Left",
+            "right_table": right_tables[0] if right_tables else "Right",
+            "on": [( _strip_brackets(l.split(".")[-1]), _strip_brackets(r.split(".")[-1]) ) for l, r in on_pairs],
+        })
+    elif rtype == "union":
+        u_tables = _collect_relation_tables(rel_elem)
+        if u_tables:
+            unions.append({
+                "name": rel_elem.attrib.get("name") or "Union",
+                "tables": u_tables,
+            })
+
+    for ch in child_rels:
+        _walk_physical_joins(ch, joins, unions)
+
+
+def parse_tableau_workbook(path: str) -> Dict[str, Any]:
+    """Parse a .twb or .twbx Tableau workbook for schemas, joins, relationships, and calculated fields."""
+    ext = os.path.splitext(path)[1].lower()
+    wb_name = os.path.basename(path)
+    xml_bytes: Optional[bytes] = None
+    embedded_data_files: List[str] = []
+
+    if ext == ".twbx":
+        with zipfile.ZipFile(path, "r") as zf:
+            names = zf.namelist()
+            twb_candidates = [n for n in names if n.lower().endswith(".twb")]
+            if not twb_candidates:
+                raise ValueError(f"No .twb workbook XML found inside archive '{wb_name}'.")
+            # Prefer root-level .twb if multiple exist
+            twb_candidates.sort(key=lambda n: (n.count("/"), len(n)))
+            xml_bytes = zf.read(twb_candidates[0])
+            embedded_data_files = [
+                n for n in names
+                if os.path.splitext(n)[1].lower() in (".csv", ".xlsx", ".xlsm", ".xls")
+            ]
+    elif ext == ".twb":
+        with open(path, "rb") as f:
+            xml_bytes = f.read()
+    else:
+        raise ValueError(f"Unsupported Tableau workbook extension '{ext}'.")
+
+    root = ET.fromstring(xml_bytes)
+
+    datasources: List[Dict[str, Any]] = []
+    parameters: List[Dict[str, Any]] = []
+
+    for ds in root.findall("./datasources/datasource"):
+        ds_name = ds.attrib.get("name", "")
+        ds_caption = ds.attrib.get("caption") or ds_name or "Data Source"
+
+        if ds_name.lower() == "parameters":
+            for col in ds.findall("./column"):
+                p_name = col.attrib.get("caption") or _strip_brackets(col.attrib.get("name", ""))
+                if not p_name:
+                    continue
+                parameters.append({
+                    "name": p_name,
+                    "datatype": col.attrib.get("datatype", ""),
+                    "domain": col.attrib.get("param-domain-type", ""),
+                    "value": col.attrib.get("value", ""),
+                })
+            continue
+
+        # Map internal calc ID -> human caption for resolving formula references
+        calc_id_map: Dict[str, str] = {}
+        calculated_fields: List[Dict[str, Any]] = []
+        ds_columns: List[Dict[str, Any]] = []
+
+        for col in ds.findall("./column"):
+            raw_name = col.attrib.get("name", "")
+            if "__tableau_internal_object_id__" in raw_name:
+                continue
+            caption = col.attrib.get("caption") or _strip_brackets(raw_name)
+            if raw_name and caption:
+                calc_id_map[raw_name] = f"[{caption}]"
+
+            col_entry = {
+                "name": caption,
+                "internal_name": raw_name,
+                "datatype": col.attrib.get("datatype", ""),
+                "role": col.attrib.get("role", ""),
+                "type": col.attrib.get("type", ""),
+            }
+            calc_el = col.find("./calculation")
+            if calc_el is not None and (calc_el.attrib.get("formula") or "").strip():
+                raw_formula = calc_el.attrib.get("formula", "").strip()
+                calculated_fields.append({
+                    "name": caption,
+                    "internal_name": raw_name,
+                    "formula": raw_formula,
+                    "datatype": col.attrib.get("datatype", ""),
+                    "role": col.attrib.get("role", ""),
+                    "datasource": ds_caption,
+                })
+            else:
+                ds_columns.append(col_entry)
+
+        # Resolve internal calculation IDs inside formulas (e.g. [Calculation_123] -> [Profit Margin])
+        for cf in calculated_fields:
+            resolved = cf["formula"]
+            for cid, cname in calc_id_map.items():
+                if cid in resolved and cid != cname:
+                    resolved = resolved.replace(cid, cname)
+            cf["formula"] = resolved
+
+        # Extract tables & columns from metadata-records
+        tables_cols: Dict[str, List[Dict[str, str]]] = {}
+        for mr in ds.findall(".//metadata-records/metadata-record"):
+            if mr.attrib.get("class") != "column":
+                continue
+            local_name = _strip_brackets(mr.findtext("local-name") or "")
+            remote_name = _strip_brackets(mr.findtext("remote-name") or "")
+            local_type = (mr.findtext("local-type") or "").strip()
+            parent_raw = mr.findtext("parent-name") or ""
+            parent_tbl = _clean_tableau_table_name(parent_raw) or ds_caption
+            col_label = local_name or remote_name
+            if not col_label or "__tableau_internal_object_id__" in col_label:
+                continue
+            tables_cols.setdefault(parent_tbl, [])
+            if not any(c["name"] == col_label for c in tables_cols[parent_tbl]):
+                tables_cols[parent_tbl].append({
+                    "name": col_label,
+                    "datatype": local_type,
+                    "remote_name": remote_name,
+                })
+
+        # Physical joins & unions inside <connection>
+        joins: List[Dict[str, Any]] = []
+        unions: List[Dict[str, Any]] = []
+        table_names_from_rels: List[str] = []
+        for conn in ds.findall("./connection"):
+            for rel in conn:
+                if rel.tag.endswith("relation"):
+                    _walk_physical_joins(rel, joins, unions)
+                    for tn in _collect_relation_tables(rel):
+                        if tn not in table_names_from_rels:
+                            table_names_from_rels.append(tn)
+
+        # Logical relationships (Tableau 2020.2+ object-graph)
+        logical_rels: List[Dict[str, Any]] = []
+        for elem in ds.iter():
+            if elem.tag.endswith("object-graph"):
+                obj_map: Dict[str, str] = {}
+                for obj in elem.findall(".//objects/object"):
+                    oid = obj.attrib.get("id", "")
+                    ocap = obj.attrib.get("caption") or ""
+                    if not ocap:
+                        rel_t = obj.find(".//relation")
+                        if rel_t is not None:
+                            ocap = _clean_tableau_table_name(rel_t.attrib.get("name") or rel_t.attrib.get("table") or "")
+                    if oid:
+                        obj_map[oid] = ocap or oid
+                    # Also collect physical joins nested inside an object's properties
+                    for prop_rel in obj.findall("./properties/relation"):
+                        _walk_physical_joins(prop_rel, joins, unions)
+
+                for rel in elem.findall(".//relationships/relationship"):
+                    ep1 = rel.find("./first-end-point")
+                    ep2 = rel.find("./second-end-point")
+                    t1 = obj_map.get(ep1.attrib.get("object-id", "") if ep1 is not None else "", "Left")
+                    t2 = obj_map.get(ep2.attrib.get("object-id", "") if ep2 is not None else "", "Right")
+                    expr = rel.find("./expression")
+                    on_pairs = _extract_join_pairs(expr)
+                    logical_rels.append({
+                        "model": "Logical Relationship (Noodle)",
+                        "join_type": "LOGICAL",
+                        "left_table": t1,
+                        "right_table": t2,
+                        "on": [(_strip_brackets(l.split(".")[-1]), _strip_brackets(r.split(".")[-1])) for l, r in on_pairs],
+                    })
+
+        # Ensure tables discovered via relations or columns are represented
+        for tn in table_names_from_rels:
+            tables_cols.setdefault(tn, [])
+        if not tables_cols and ds_columns:
+            tables_cols[ds_caption] = [{"name": c["name"], "datatype": c["datatype"]} for c in ds_columns]
+
+        datasources.append({
+            "name": ds_name,
+            "caption": ds_caption,
+            "tables": tables_cols,
+            "joins": joins,
+            "logical_relationships": logical_rels,
+            "unions": unions,
+            "calculated_fields": calculated_fields,
+            "columns": ds_columns,
+        })
+
+    worksheets = [
+        ws.attrib.get("name", "")
+        for ws in root.findall("./worksheets/worksheet")
+        if ws.attrib.get("name")
+    ]
+
+    return {
+        "workbook_name": wb_name,
+        "source_path": path,
+        "datasources": datasources,
+        "parameters": parameters,
+        "worksheets": worksheets,
+        "embedded_data_files": embedded_data_files,
+    }
+
+
+def _workbook_summary_lines(wb: Dict[str, Any]) -> List[str]:
+    lines = [f"Workbook: {wb['workbook_name']}"]
+    for ds in wb.get("datasources", []):
+        lines.append(f"Data source '{ds['caption']}': {len(ds['tables'])} table(s), "
+                     f"{len(ds['logical_relationships'])} logical relationship(s), "
+                     f"{len(ds['joins'])} physical join(s), {len(ds['calculated_fields'])} calculated field(s).")
+        for r in ds.get("logical_relationships", []):
+            on_txt = ", ".join(f"[{a}] = [{b}]" for a, b in r["on"]) or "(expression)"
+            lines.append(f"  Logical Relationship (Noodle): {r['left_table']} <-> {r['right_table']} on {on_txt}")
+        for j in ds.get("joins", []):
+            on_txt = ", ".join(f"[{a}] = [{b}]" for a, b in j["on"]) or "(clause)"
+            lines.append(f"  Physical {j['join_type']} Join: {j['left_table']} <-> {j['right_table']} on {on_txt}")
+        for cf in ds.get("calculated_fields", [])[:15]:
+            f_one = cf["formula"].replace("\n", " ")
+            lines.append(f"  Calculated Field [{cf['name']}]: {f_one[:120]}")
+    if wb.get("parameters"):
+        lines.append("Parameters: " + ", ".join(f"[{p['name']}] ({p['datatype']})" for p in wb["parameters"][:10]))
+    return lines
 
 
 def smart_load_file(path: str) -> List[Dict[str, Any]]:
@@ -454,7 +765,94 @@ def smart_load_file(path: str) -> List[Dict[str, Any]]:
             "raw_shape": raw_df.shape,
             "clean_shape": cleaned_df.shape,
         })
+    elif low_ext in (".twb", ".twbx"):
+        wb = parse_tableau_workbook(path)
+        wb_lines = _workbook_summary_lines(wb)
+
+        # If .twbx contains embedded CSV/Excel data files, extract and load them
+        if low_ext == ".twbx" and wb.get("embedded_data_files"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with zipfile.ZipFile(path, "r") as zf:
+                    for member in wb["embedded_data_files"]:
+                        safe_name = os.path.basename(member)
+                        if not safe_name:
+                            continue
+                        dest = os.path.join(tmpdir, safe_name)
+                        with zf.open(member) as src, open(dest, "wb") as dst:
+                            dst.write(src.read())
+                        try:
+                            sub_tables = smart_load_file(dest)
+                            for st in sub_tables:
+                                st["source_path"] = f"{path}::{member}"
+                                st["workbook_info"] = wb
+                                st["report"] = list(st.get("report", [])) + [
+                                    f"Extracted from Tableau packaged workbook '{file_name}' ({member})."
+                                ] + wb_lines[:4]
+                                results.append(st)
+                        except Exception as e:
+                            results.append({
+                                "name": os.path.splitext(safe_name)[0],
+                                "df": pd.DataFrame(),
+                                "report": [f"Failed to read embedded data '{member}': {e}"],
+                                "source_path": f"{path}::{member}",
+                                "sheet_name": None,
+                                "raw_shape": (0, 0),
+                                "clean_shape": (0, 0),
+                                "workbook_info": wb,
+                                "error": str(e),
+                            })
+
+        # If .twb (XML-only) or .twbx had no CSV/Excel data (e.g. .hyper extract only), build schema-only tables
+        loaded_names_lower = {r["name"].lower() for r in results if not r.get("error")}
+        for ds in wb.get("datasources", []):
+            for tname, tcols in ds.get("tables", {}).items():
+                if tname.lower() in loaded_names_lower:
+                    continue
+                if not tcols:
+                    continue
+                col_dict: Dict[str, pd.Series] = {}
+                for c in tcols:
+                    cname = c["name"]
+                    dt = (c.get("datatype") or "").lower()
+                    if dt in ("integer", "int"):
+                        col_dict[cname] = pd.Series(dtype="int64")
+                    elif dt in ("real", "float", "double", "number"):
+                        col_dict[cname] = pd.Series(dtype="float64")
+                    elif dt in ("date", "datetime"):
+                        col_dict[cname] = pd.Series(dtype="datetime64[ns]")
+                    elif dt == "boolean":
+                        col_dict[cname] = pd.Series(dtype="bool")
+                    else:
+                        col_dict[cname] = pd.Series(dtype="object")
+                schema_df = pd.DataFrame(col_dict)
+                results.append({
+                    "name": tname,
+                    "df": schema_df,
+                    "report": [
+                        f"Parsed Tableau schema from '{file_name}' (data source: '{ds['caption']}', schema-only metadata)."
+                    ] + wb_lines,
+                    "source_path": path,
+                    "sheet_name": ds["caption"],
+                    "raw_shape": (0, len(schema_df.columns)),
+                    "clean_shape": (0, len(schema_df.columns)),
+                    "is_schema_only": True,
+                    "workbook_info": wb,
+                })
+
+        if not results:
+            results.append({
+                "name": file_stem,
+                "df": pd.DataFrame(),
+                "report": ["Parsed Tableau workbook metadata."] + wb_lines,
+                "source_path": path,
+                "sheet_name": None,
+                "raw_shape": (0, 0),
+                "clean_shape": (0, 0),
+                "is_schema_only": True,
+                "workbook_info": wb,
+            })
+
     else:
-        raise ValueError(f"Unsupported file type '{ext}'. Supported: CSV, XLSX, XLSM, XLS")
+        raise ValueError(f"Unsupported file type '{ext}'. Supported: CSV, XLSX, XLSM, XLS, TWB, TWBX")
 
     return results

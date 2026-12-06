@@ -16,6 +16,7 @@ FORMULA_CATEGORIES = [
     "All Categories",
     "Aggregation & LOD",
     "Table Calculations",
+    "Filters & Order of Operations",
     "Date Functions",
     "Conditional Logic & Text",
     "Financial & Business Ratios",
@@ -248,6 +249,63 @@ FORMULAS: List[Dict[str, Any]] = [
         "fields": ["Unit Price", "Discount"],
         "compute_using": None,
     },
+    # 6. Advanced LOD & Filters / Order of Operations
+    {
+        "category": "Aggregation & LOD",
+        "name": "First Purchase / Cohort Date (FIXED)",
+        "formula": "{ FIXED [Customer ID] : MIN([Order Date]) }",
+        "purpose": "Finds each customer's acquisition/first order date regardless of view shelves (cohort analysis).",
+        "fields": ["Customer ID", "Order Date"],
+        "compute_using": None,
+    },
+    {
+        "category": "Aggregation & LOD",
+        "name": "Customer Order Frequency (FIXED)",
+        "formula": "{ FIXED [Customer ID] : COUNTD([Order ID]) }",
+        "purpose": "Counts distinct orders per customer; convert to Dimension to bin repeat vs one-time buyers.",
+        "fields": ["Customer ID", "Order ID"],
+        "compute_using": None,
+    },
+    {
+        "category": "Aggregation & LOD",
+        "name": "Percent of Region Total (FIXED)",
+        "formula": "SUM([Sales]) / SUM({ FIXED [Region] : SUM([Sales]) })",
+        "purpose": "Share of regional total that stays fixed at Region level even when Category/State filters apply (unless Context).",
+        "fields": ["Sales", "Region"],
+        "compute_using": None,
+    },
+    {
+        "category": "Table Calculations",
+        "name": "Top N Filter via INDEX()",
+        "formula": "INDEX() <= 5",
+        "purpose": "Table Calc Top-N filter: runs AFTER Dimension filters in Order of Operations without needing a Context filter.",
+        "fields": [],
+        "compute_using": "Specific Dimension (sorted descending by Measure)",
+    },
+    {
+        "category": "Filters & Order of Operations",
+        "name": "Attribute Single-Value Check (ATTR)",
+        "formula": "ATTR([Category])",
+        "purpose": "Returns [Category] if all rows in the partition share one value, otherwise '*' (useful in blended/grouped headers).",
+        "fields": ["Category"],
+        "compute_using": None,
+    },
+    {
+        "category": "Filters & Order of Operations",
+        "name": "Context Filter + FIXED LOD Pattern",
+        "formula": "{ FIXED [Category] : SUM([Sales]) }",
+        "purpose": "Order of Operations: Add [Region] to Context (gray pill) so it filters BEFORE FIXED LOD / Top N executes.",
+        "fields": ["Category", "Sales"],
+        "compute_using": None,
+    },
+    {
+        "category": "Filters & Order of Operations",
+        "name": "Table Calc Filter (Preserve Running Total)",
+        "formula": "LOOKUP(MIN(YEAR([Order Date])), 0)",
+        "purpose": "Hides years visually AFTER Table Calculations compute, keeping RUNNING_SUM / YoY % intact.",
+        "fields": ["Order Date"],
+        "compute_using": "Date Dimension",
+    },
 ]
 
 # Tableau Shelf names to highlight visually
@@ -272,7 +330,7 @@ def validate_formula_fields(formula_item: Dict[str, Any], active_columns: Set[st
     """
     if not active_columns:
         if formula_item.get("compute_using"):
-            return "table_calc", f"⚙️ {formula_item['compute_using']}"
+            return "table_calc", f"Compute Using: {formula_item['compute_using']}"
         return "neutral", "Select table to validate"
 
     missing = []
@@ -295,71 +353,70 @@ def validate_formula_fields(formula_item: Dict[str, Any], active_columns: Set[st
     if formula_item.get("compute_using"):
         cu = formula_item["compute_using"]
         if missing:
-            return "missing", f"⚠️ Needs [{', '.join(missing)}] | ⚙️ Compute Using: {cu}"
-        return "table_calc", f"✓ Ready | ⚙️ Compute Using: {cu}"
+            return "missing", f"Needs [{', '.join(missing)}] | Compute Using: {cu}"
+        return "table_calc", f"Ready | Compute Using: {cu}"
 
     if missing:
-        return "missing", f"⚠️ Needs [{', '.join(missing)}] (substitute with your field)"
+        return "missing", f"Needs [{', '.join(missing)}] (substitute field)"
 
-    return "ready", "✓ Ready in dataset"
+    return "ready", "Ready in dataset"
 
 
 def configure_exam_tags(text_widget: Any) -> None:
-    """Configure rich typography, shelf badges, and card tags on a Tkinter Text widget."""
-    # Base configuration
-    text_widget.tag_configure("base", font=("Segoe UI", 10), foreground="#1e293b")
+    """Configure clean Windows desktop typography and structured tags on a Tkinter Text widget."""
+    text_widget.tag_configure("base", font=("Segoe UI", 10), foreground="#1f2328")
 
-    # Section Headers
-    text_widget.tag_configure("h_task", font=("Segoe UI", 11, "bold"), foreground="#0f2d59",
-                              background="#f1f5f9", spacing1=12, spacing3=4, lmargin1=8, lmargin2=8)
-    text_widget.tag_configure("h_fields", font=("Segoe UI", 11, "bold"), foreground="#1e3a8a",
-                              background="#eff6ff", spacing1=12, spacing3=4, lmargin1=8, lmargin2=8)
-    text_widget.tag_configure("h_steps", font=("Segoe UI", 11, "bold"), foreground="#065f46",
-                              background="#ecfdf5", spacing1=12, spacing3=4, lmargin1=8, lmargin2=8)
-    text_widget.tag_configure("h_result", font=("Segoe UI", 11, "bold"), foreground="#1e293b",
-                              background="#f8fafc", spacing1=12, spacing3=4, lmargin1=8, lmargin2=8)
-    text_widget.tag_configure("h_calc", font=("Segoe UI", 11, "bold"), foreground="#581c87",
-                              background="#faf5ff", spacing1=12, spacing3=4, lmargin1=8, lmargin2=8)
-    text_widget.tag_configure("h_tip", font=("Segoe UI", 11, "bold"), foreground="#92400e",
-                              background="#fffbeb", spacing1=12, spacing3=4, lmargin1=8, lmargin2=8)
-    text_widget.tag_configure("h_generic", font=("Segoe UI", 11, "bold"), foreground="#0f172a",
-                              background="#f1f5f9", spacing1=10, spacing3=4, lmargin1=8, lmargin2=8)
+    # Clean standard section headings (consistent Windows accent blue / dark slate, no rainbow bars)
+    hdr_cfg = {"font": ("Segoe UI", 10, "bold"), "foreground": "#005a9e",
+               "background": "#f3f4f6", "spacing1": 10, "spacing3": 3, "lmargin1": 6, "lmargin2": 6}
+    text_widget.tag_configure("h_task", **hdr_cfg)
+    text_widget.tag_configure("h_fields", **hdr_cfg)
+    text_widget.tag_configure("h_steps", **hdr_cfg)
+    text_widget.tag_configure("h_result", **hdr_cfg)
+    text_widget.tag_configure("h_calc", **hdr_cfg)
+    text_widget.tag_configure("h_ooo", font=("Segoe UI", 10, "bold"), foreground="#8a4b00",
+                              background="#f3f4f6", spacing1=10, spacing3=3, lmargin1=6, lmargin2=6)
+    text_widget.tag_configure("h_tip", font=("Segoe UI", 10, "bold"), foreground="#323130",
+                              background="#f3f4f6", spacing1=10, spacing3=3, lmargin1=6, lmargin2=6)
+    text_widget.tag_configure("h_generic", **hdr_cfg)
 
     # Numbered Steps & Bullets
-    text_widget.tag_configure("step_num", font=("Segoe UI", 10, "bold"), foreground="#2563eb")
-    text_widget.tag_configure("step_row", font=("Segoe UI", 10), foreground="#1e293b",
-                              lmargin1=14, lmargin2=38, spacing1=3, spacing3=3)
-    text_widget.tag_configure("bullet_dot", font=("Segoe UI", 10, "bold"), foreground="#3b82f6")
-    text_widget.tag_configure("bullet_row", font=("Segoe UI", 10), foreground="#1e293b",
+    text_widget.tag_configure("step_num", font=("Segoe UI", 10, "bold"), foreground="#005a9e")
+    text_widget.tag_configure("step_row", font=("Segoe UI", 10), foreground="#1f2328",
+                              lmargin1=14, lmargin2=36, spacing1=2, spacing3=2)
+    text_widget.tag_configure("bullet_dot", font=("Segoe UI", 10, "bold"), foreground="#005a9e")
+    text_widget.tag_configure("bullet_row", font=("Segoe UI", 10), foreground="#1f2328",
                               lmargin1=14, lmargin2=28, spacing1=2, spacing3=2)
 
-    # Visual Badges & Inline Elements
-    text_widget.tag_configure("shelf_pill", font=("Segoe UI", 9, "bold"), foreground="#1e40af",
-                              background="#dbeafe")
-    text_widget.tag_configure("field_pill", font=("Consolas", 10, "bold"), foreground="#0f172a",
-                              background="#e2e8f0")
-    text_widget.tag_configure("arrow", font=("Segoe UI", 10, "bold"), foreground="#64748b")
-    text_widget.tag_configure("bold_inline", font=("Segoe UI", 10, "bold"), foreground="#0f172a")
-    text_widget.tag_configure("normal_inline", font=("Segoe UI", 10), foreground="#1e293b")
+    # Inline Elements (subtle Windows-style code/shelf highlights)
+    text_widget.tag_configure("shelf_pill", font=("Segoe UI", 9, "bold"), foreground="#004578",
+                              background="#e5f1fb")
+    text_widget.tag_configure("field_pill", font=("Consolas", 9, "bold"), foreground="#1f2328",
+                              background="#ededed")
+    text_widget.tag_configure("arrow", font=("Segoe UI", 10, "bold"), foreground="#605e5c")
+    text_widget.tag_configure("bold_inline", font=("Segoe UI", 10, "bold"), foreground="#111827")
+    text_widget.tag_configure("normal_inline", font=("Segoe UI", 10), foreground="#1f2328")
 
-    # Formula & Callout Cards
-    text_widget.tag_configure("code_block", font=("Consolas", 10), foreground="#0f172a",
-                              background="#f1f5f9", lmargin1=24, lmargin2=24, spacing1=3, spacing3=3)
-    text_widget.tag_configure("tip_box", font=("Segoe UI", 10), foreground="#78350f",
-                              background="#fffbeb", lmargin1=14, lmargin2=14, spacing1=4, spacing3=4, rmargin=14)
-    text_widget.tag_configure("calc_none", font=("Segoe UI", 10, "bold"), foreground="#15803d",
-                              background="#f0fdf4", lmargin1=14, lmargin2=14, spacing1=4, spacing3=4)
-    text_widget.tag_configure("result_box", font=("Segoe UI", 10), foreground="#0f172a",
-                              background="#f8fafc", lmargin1=14, lmargin2=14, spacing1=4, spacing3=4)
+    # Formula & Callout Blocks
+    text_widget.tag_configure("code_block", font=("Consolas", 10), foreground="#1f2328",
+                              background="#f5f5f5", lmargin1=20, lmargin2=20, spacing1=2, spacing3=2)
+    text_widget.tag_configure("tip_box", font=("Segoe UI", 10), foreground="#323130",
+                              background="#f8f9fa", lmargin1=12, lmargin2=12, spacing1=3, spacing3=3, rmargin=12)
+    text_widget.tag_configure("calc_none", font=("Segoe UI", 10), foreground="#107c10",
+                              background="#f8f9fa", lmargin1=12, lmargin2=12, spacing1=3, spacing3=3)
+    text_widget.tag_configure("result_box", font=("Segoe UI", 10), foreground="#1f2328",
+                              background="#fafafa", lmargin1=12, lmargin2=12, spacing1=3, spacing3=3)
+    text_widget.tag_configure("ooo_box", font=("Segoe UI", 10), foreground="#6b3e00",
+                              background="#fafafa", lmargin1=12, lmargin2=12, spacing1=3, spacing3=3, rmargin=12)
 
-    # Chat Transcript Tags
-    text_widget.tag_configure("chat_user_hdr", font=("Segoe UI", 10, "bold"), foreground="#1e40af",
-                              background="#eff6ff", spacing1=10, spacing3=2, lmargin1=8, lmargin2=8)
-    text_widget.tag_configure("chat_user_msg", font=("Segoe UI", 11), foreground="#0f172a",
-                              background="#f8fafc", lmargin1=14, lmargin2=14, spacing1=2, spacing3=6)
-    text_widget.tag_configure("chat_bot_hdr", font=("Segoe UI", 10, "bold"), foreground="#065f46",
-                              background="#ecfdf5", spacing1=10, spacing3=2, lmargin1=8, lmargin2=8)
-    text_widget.tag_configure("chat_divider", font=("Segoe UI", 9), foreground="#cbd5e1",
+    # Chat Transcript Tags (ChatGPT / Claude style message blocks)
+    text_widget.tag_configure("chat_user_hdr", font=("Segoe UI", 9, "bold"), foreground="#005a9e",
+                              background="#f3f6fb", spacing1=8, spacing3=2, lmargin1=10, lmargin2=10, rmargin=10)
+    text_widget.tag_configure("chat_user_msg", font=("Segoe UI", 10), foreground="#1f2328",
+                              background="#f3f6fb", lmargin1=12, lmargin2=12, rmargin=10, spacing1=2, spacing3=8)
+    text_widget.tag_configure("chat_bot_hdr", font=("Segoe UI", 9, "bold"), foreground="#1f2328",
+                              background="#ffffff", spacing1=10, spacing3=3, lmargin1=6, lmargin2=6)
+    text_widget.tag_configure("chat_divider", font=("Segoe UI", 9), foreground="#e5e7eb",
                               spacing1=6, spacing3=6)
 
 
@@ -390,24 +447,24 @@ def _tokenize_inline_text(text: str) -> List[Tuple[str, str]]:
 
 
 def append_user_message(text_widget: Any, query: str, timestamp: str = "") -> None:
-    """Append a styled user query bubble to the chat transcript."""
+    """Append a user query block to the transcript."""
     configure_exam_tags(text_widget)
     text_widget.config(state="normal")
     time_str = f" [{timestamp}]" if timestamp else ""
-    text_widget.insert("end", f"\n💬  You{time_str}:\n", ("chat_user_hdr",))
+    text_widget.insert("end", f"\nYou{time_str}:\n", ("chat_user_hdr",))
     text_widget.insert("end", f"  {query.strip()}\n\n", ("chat_user_msg",))
     text_widget.config(state="disabled")
     text_widget.see("end")
 
 
 def append_assistant_message(text_widget: Any, raw_markdown: str) -> None:
-    """Append a styled assistant answer to the chat transcript."""
+    """Append an assistant answer block to the transcript."""
     configure_exam_tags(text_widget)
     text_widget.config(state="normal")
-    text_widget.insert("end", "🎓  Tableau Exam Helper:\n", ("chat_bot_hdr",))
+    text_widget.insert("end", "Tableau Exam Helper:\n", ("chat_bot_hdr",))
     render_exam_answer(text_widget, raw_markdown, clear=False)
     text_widget.config(state="normal")
-    text_widget.insert("end", "\n" + "─" * 70 + "\n", ("chat_divider",))
+    text_widget.insert("end", "\n" + "─" * 72 + "\n", ("chat_divider",))
     text_widget.config(state="disabled")
     text_widget.see("end")
 
@@ -446,36 +503,40 @@ def render_exam_answer(text_widget: Any, raw_markdown: str, clear: bool = True) 
 
         # Section Headings
         header_norm = raw_line.lstrip("#").strip().upper()
-        if raw_line.startswith("#") or (raw_line.endswith(":") and len(raw_line) <= 30 and header_norm in (
+        if raw_line.startswith("#") or (raw_line.endswith(":") and len(raw_line) <= 35 and header_norm in (
             "QUESTION", "TASK", "FIELDS TO USE", "FIELDS REQUIRED", "STEP-BY-STEP SOLUTION",
-            "STEPS", "FINAL RESULT", "RESULT", "CALCULATED FIELD", "EXAM TIP", "TIP"
+            "STEPS", "FINAL RESULT", "RESULT", "CALCULATED FIELD", "ORDER OF OPERATIONS",
+            "EXAM TIP", "TIP"
         )):
             if "QUESTION" in header_norm or "TASK" in header_norm:
                 cur_section = "task"
-                text_widget.insert("end", "\n🎯  EXAM TASK\n", ("h_task",))
+                text_widget.insert("end", "\nEXAM TASK\n", ("h_task",))
             elif "FIELD" in header_norm and ("USE" in header_norm or "REQ" in header_norm or "TO" in header_norm):
                 cur_section = "fields"
-                text_widget.insert("end", "\n📋  FIELDS REQUIRED\n", ("h_fields",))
+                text_widget.insert("end", "\nFIELDS REQUIRED\n", ("h_fields",))
             elif "STEP" in header_norm:
                 cur_section = "steps"
-                text_widget.insert("end", "\n⚡  STEP-BY-STEP SOLUTION\n", ("h_steps",))
+                text_widget.insert("end", "\nSTEP-BY-STEP SOLUTION\n", ("h_steps",))
             elif "RESULT" in header_norm:
                 cur_section = "result"
-                text_widget.insert("end", "\n📊  FINAL RESULT\n", ("h_result",))
+                text_widget.insert("end", "\nFINAL RESULT\n", ("h_result",))
             elif "CALC" in header_norm:
                 cur_section = "calc"
-                text_widget.insert("end", "\n🧮  CALCULATED FIELD\n", ("h_calc",))
+                text_widget.insert("end", "\nCALCULATED FIELD\n", ("h_calc",))
+            elif "ORDER OF OPERATIONS" in header_norm:
+                cur_section = "ooo"
+                text_widget.insert("end", "\nORDER OF OPERATIONS\n", ("h_ooo",))
             elif "TIP" in header_norm:
                 cur_section = "tip"
-                text_widget.insert("end", "\n💡  EXAM TIP\n", ("h_tip",))
+                text_widget.insert("end", "\nEXAM TIP\n", ("h_tip",))
             else:
                 cur_section = "generic"
-                text_widget.insert("end", f"\n📌  {header_norm.title()}\n", ("h_generic",))
+                text_widget.insert("end", f"\n{header_norm.title()}\n", ("h_generic",))
             continue
 
         # Handle Calculated Field: Not required
         if cur_section == "calc" and any(w in raw_line.lower() for w in ("not required", "none", "not needed")):
-            text_widget.insert("end", "  ✓ Calculated field: Not required (standard Tableau drag-and-drop handles this).\n", ("calc_none",))
+            text_widget.insert("end", "  Not required (standard Tableau drag-and-drop handles this).\n", ("calc_none",))
             continue
 
         # Numbered Steps (e.g., 1. Drag City -> Rows.)
@@ -503,6 +564,11 @@ def render_exam_answer(text_widget: Any, raw_markdown: str, clear: bool = True) 
             text_widget.insert("end", "  ", ("tip_box",))
             for tag, val in _tokenize_inline_text(raw_line):
                 text_widget.insert("end", val, (tag, "tip_box"))
+            text_widget.insert("end", "\n")
+        elif cur_section == "ooo":
+            text_widget.insert("end", "  ", ("ooo_box",))
+            for tag, val in _tokenize_inline_text(raw_line):
+                text_widget.insert("end", val, (tag, "ooo_box"))
             text_widget.insert("end", "\n")
         elif cur_section == "result":
             text_widget.insert("end", "  ", ("result_box",))
@@ -597,7 +663,9 @@ def extract_formula(raw_markdown: str) -> str:
             capturing_formula = False
             continue
         if in_calc:
-            if (raw.startswith("#") and not is_calc_header) or (raw and header_norm in ("EXAM TIP", "EXAM TIP:", "STEPS", "STEPS:", "RESULT", "FINAL RESULT")):
+            if (raw.startswith("#") and not is_calc_header) or (raw and header_norm in (
+                "ORDER OF OPERATIONS", "ORDER OF OPERATIONS:", "EXAM TIP", "EXAM TIP:", "STEPS", "STEPS:", "RESULT", "FINAL RESULT"
+            )):
                 break
             # Skip "Not required"
             if any(w in raw.lower() for w in ("not required", "not needed", "none")):

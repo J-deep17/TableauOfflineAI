@@ -1,6 +1,9 @@
 """Talks to a local LM Studio (OpenAI-compatible) server. Standard library only."""
 import json
+import logging
+import os
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -8,6 +11,27 @@ import urllib.request
 import pandas as pd
 
 AUTO = "auto-detect model"
+
+logger = logging.getLogger("tableau_offline_ai.llm")
+if not logger.handlers:
+    logger.addHandler(logging.NullHandler())
+
+
+def configure_error_logging(log_path=None):
+    """Attach a file logger for LM Studio errors if not already configured."""
+    if log_path is None:
+        log_path = os.path.join(os.path.expanduser("~"), "TableauOfflineAI_error.log")
+    for h in logger.handlers:
+        if isinstance(h, logging.FileHandler) and os.path.abspath(getattr(h, "baseFilename", "")) == os.path.abspath(log_path):
+            return
+    try:
+        fh = logging.FileHandler(log_path, encoding="utf-8")
+        fh.setLevel(logging.WARNING)
+        fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+        logger.addHandler(fh)
+        logger.setLevel(logging.INFO)
+    except Exception:  # noqa: BLE001
+        pass
 
 SCHEMA_SYSTEM = (
     "You are an expert Data Architect, Database Modeler, and Tableau Certified Data Specialist.\n"
@@ -63,34 +87,38 @@ SYSTEM = (
     "1. Drag `[Field]` -> Rows.\n"
     "2. Drag `[Field]` -> Columns.\n"
     "3. Set Marks to [Bar / Line / Square / Map / Pie / Scatter].\n"
-    "4. [Sort / Filter / Top N / Table Calculation action if needed].\n"
+    "4. [Sort / Filter / Context Filter / Top N / LOD / Table Calculation (with Compute Using) action if needed].\n"
     "5. [Additional necessary actions].\n"
-    "(Aim for 5 to 7 concise numbered steps. One clear action per step. Always specify Tableau shelves: Rows, Columns, Marks, Filters, Color, Size, Detail, Tooltip.)\n\n"
+    "(Aim for 5 to 8 concise numbered steps. One clear action per step. Always specify Tableau shelves: Rows, Columns, Marks, Filters, Color, Size, Detail, Tooltip. For Table Calculations, ALWAYS state exact Compute Using setting, e.g. Table (down) or Specific Dimensions.)\n\n"
     "### FINAL RESULT\n"
-    "[1-2 sentences stating what the final chart/view displays. If exact figures were verified in the facts, include them concisely, e.g.: 'Top 5 cities ranked: New York ($256k), Los Angeles ($175k)...']\n\n"
+    "[1-2 sentences stating what the final chart/view displays AND quoting exact Pandas-verified figures from VERIFIED FACTS, e.g.: 'Top 5 cities ranked: New York ($256,368.16), Los Angeles ($175,851.34)...']\n\n"
     "### CALCULATED FIELD\n"
     "Not required.\n"
-    "[OR IF REQUIRED:\n"
+    "[OR IF REQUIRED (e.g. LOD expressions, custom ratios, conditional flags, table calcs):\n"
     "Field Name: [Name]\n"
     "Formula:\n"
     "```tableau\n"
-    "[Valid Tableau formula syntax using exact [Field] names]\n"
+    "[Valid Tableau formula syntax using exact [Field] names, e.g. { FIXED [Dim] : SUM([Sales]) }, { INCLUDE ... }, { EXCLUDE ... }, RUNNING_SUM(...), RANK(...)]\n"
     "```\n"
     "Steps:\n"
     "1. Right-click Data pane -> Create Calculated Field.\n"
     "2. Name it `[Name]`.\n"
     "3. Paste formula and click OK.\n"
-    "4. Drag `[Name]` to [Shelf].]\n\n"
+    "4. Drag `[Name]` to [Shelf] (if Table Calc, right-click pill -> Compute Using -> [Direction/Dimension]).]\n\n"
+    "### ORDER OF OPERATIONS\n"
+    "[Only include if filters, Top N, Context Filters, LODs, or Table Calc filters interact; state the exact Tableau Order of Operations pipeline step(s): Extract -> Data Source -> Context Filter -> FIXED LOD / Top N / Sets -> Dimension Filter -> INCLUDE / EXCLUDE LOD -> Measure Filter -> Table Calc -> Table Calc Filter. Otherwise write 'Standard Dimension/Measure aggregation; no special Context Filter needed.']\n\n"
     "### EXAM TIP\n"
-    "[1 short sentence warning, common exam mistake, or memory aid (e.g., 'Sales value means SUM(Sales); if asking for volume of items sold, use SUM(Quantity).')]\n\n"
+    "[1 short sentence warning, common exam mistake, or memory aid (e.g., 'Add [Region] to Context so the Top N / FIXED LOD runs AFTER filtering by Region.')]\n\n"
     "STRICT RULES:\n"
     "1. ONLY use fields that actually exist in the provided dataset facts. NEVER invent fields.\n"
     "2. ONLY quote numbers from the VERIFIED FACTS. Never invent or hallucinate totals.\n"
     "3. Keep steps short, clear, and action-oriented. Use '->' to indicate dragging to shelves or selecting menu items.\n"
     "4. Never suggest a calculated field when standard Tableau operations (drag, sort, Quick Table Calc, Top N filter) suffice.\n"
-    "5. If question asks for Top N: specify Drag [Dimension] -> Filters -> Top tab -> By Field: Top N by [Measure].\n"
-    "6. If question asks for distinct count: specify COUNTD([Field]), NOT COUNT([Field]).\n"
-    "7. If a calculated field is not needed, you MUST write 'Not required.' under CALCULATED FIELD.\n\n"
+    "5. For LOD expressions: use `{ FIXED [Dim] : AGG([Measure]) }` when the grain must stay independent of view shelves (remember Context Filters execute BEFORE FIXED), `{ INCLUDE [Dim] : AGG([Measure]) }` for a finer grain than the view, and `{ EXCLUDE [Dim] : AGG([Measure]) }` to omit a view dimension.\n"
+    "6. For Table Calculations (`RUNNING_SUM`, `RANK`, `RANK_DENSE`, `INDEX`, `LOOKUP`, `WINDOW_AVG`, `TOTAL`): always state `Compute Using` (Table Across, Table Down, Specific Dimensions, Restarting Every).\n"
+    "7. If question asks for Top N with another dimension filter: specify adding the dimension filter to **Context** (pill turns gray) if Top N must apply *after* that filter.\n"
+    "8. If question asks for distinct count: specify `COUNTD([Field])`, NOT `COUNT([Field])`.\n"
+    "9. If a calculated field is not needed, you MUST write 'Not required.' under CALCULATED FIELD.\n\n"
     "FOR FOLLOW-UP QUESTIONS (when the student asks a clarification or is stuck):\n"
     "Directly, clearly, and concisely answer the student's question based on the ongoing exam task.\n"
     "Tell them exactly what to click, which shelf to check, how to correct their formula error, or how to resolve their issue.\n"
@@ -107,6 +135,7 @@ def build_prompt(question, facts):
         "### STEP-BY-STEP SOLUTION\n"
         "### FINAL RESULT\n"
         "### CALCULATED FIELD\n"
+        "### ORDER OF OPERATIONS\n"
         "### EXAM TIP"
     )
 
@@ -269,20 +298,108 @@ def extract_schema_model(text, tables):
     return tree
 
 
+def _normalize_base_url(base):
+    """Normalize LM Studio base URL so '/v1' is present without duplicating it."""
+    b = (base or "http://localhost:1234/v1").strip().rstrip("/")
+    if not b:
+        return "http://localhost:1234/v1"
+    if not re.search(r"/v\d+$", b):
+        b = b + "/v1"
+    return b
+
+
 def _url(base, path):
-    return base.rstrip("/") + path
+    return _normalize_base_url(base) + path
+
+
+def build_chat_payload(model, messages, limit, temperature=0.1, stream=True):
+    """Build an OpenAI-compatible LM Studio chat completions payload."""
+    clean_msgs = []
+    for m in messages or []:
+        role = str(m.get("role") or "user").strip()
+        content = "" if m.get("content") is None else str(m.get("content"))
+        clean_msgs.append({"role": role, "content": content})
+    try:
+        max_tok = max(1, int(limit))
+    except (TypeError, ValueError):
+        max_tok = 1800
+    return {
+        "model": str(model or "").strip(),
+        "messages": clean_msgs,
+        "max_tokens": max_tok,
+        "temperature": float(temperature),
+        "stream": bool(stream),
+    }
+
+
+def _parse_sse_chunk(chunk):
+    """Parse one SSE 'data:' JSON payload. Returns dict with text, reasoning, finish, error."""
+    out = {"text": "", "reasoning": "", "finish": None, "error": None}
+    try:
+        obj = json.loads(chunk)
+    except ValueError:
+        return out
+    if not isinstance(obj, dict):
+        return out
+    if obj.get("error"):
+        err_obj = obj["error"]
+        if isinstance(err_obj, dict):
+            out["error"] = str(err_obj.get("message") or err_obj.get("code") or err_obj)
+        else:
+            out["error"] = str(err_obj)
+        return out
+    choices = obj.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return out
+    choice = choices[0] or {}
+    delta = choice.get("delta") or choice.get("message") or {}
+    out["text"] = delta.get("content") or ""
+    out["reasoning"] = delta.get("reasoning_content") or delta.get("reasoning") or ""
+    if choice.get("finish_reason"):
+        out["finish"] = choice["finish_reason"]
+    return out
+
+
+def strip_think_tags(text):
+    """Separate inline <think>...</think> blocks from visible answer text."""
+    if not text or "<think>" not in text:
+        return text or "", ""
+    thoughts = []
+
+    def _collect(m):
+        thoughts.append(m.group(1).strip())
+        return ""
+
+    cleaned = re.sub(r"<think>([\s\S]*?)</think>", _collect, text, flags=re.IGNORECASE)
+    # If an unclosed <think> remains (e.g., stopped mid-thought), move tail to thoughts
+    m_open = re.search(r"<think>([\s\S]*)$", cleaned, flags=re.IGNORECASE)
+    if m_open:
+        thoughts.append(m_open.group(1).strip())
+        cleaned = cleaned[:m_open.start()]
+    return cleaned.strip(), "\n".join(t for t in thoughts if t)
 
 
 def _request(url, api_key, data=None, timeout=15):
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json"}
+    if api_key and str(api_key).strip():
+        headers["Authorization"] = f"Bearer {str(api_key).strip()}"
     body = json.dumps(data).encode("utf-8") if data is not None else None
-    return urllib.request.urlopen(urllib.request.Request(url, data=body, headers=headers), timeout=timeout)
+    req_timeout = max(1.0, float(timeout or 15))
+    return urllib.request.urlopen(urllib.request.Request(url, data=body, headers=headers), timeout=req_timeout)
 
 
-def get_models(base_url, api_key):
-    with _request(_url(base_url, "/models"), api_key) as r:
-        data = json.loads(r.read().decode("utf-8"))
-    return [m["id"] for m in data.get("data", []) if "embed" not in m["id"].lower()]
+def get_models(base_url, api_key, timeout=15):
+    url = _url(base_url, "/models")
+    try:
+        with _request(url, api_key, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        return [
+            m["id"] for m in data.get("data", [])
+            if isinstance(m, dict) and m.get("id") and "embed" not in m["id"].lower()
+        ]
+    except Exception as e:
+        logger.error("LM Studio get_models failed (%s): %s", url, e)
+        raise
 
 
 def choose_model(base_url, api_key, wanted):
@@ -296,46 +413,95 @@ def choose_model(base_url, api_key, wanted):
 
 def start(messages, base_url, api_key, model, limit, timeout):
     """Start streaming in a background thread; returns a state dict that the UI polls."""
+    configure_error_logging()
+    timeout_sec = max(5.0, float(timeout or 300))
     state = {"content": "", "reasoning": "", "tokens": 0, "done": False, "error": None,
-             "finish": None, "stop": False, "t_start": time.time(), "t_first": None, "t_end": None}
+             "finish": None, "stop": False, "t_start": time.time(), "t_first": None, "t_end": None,
+             "_raw_content": "", "_resp": None}
+
+    def close_active_resp():
+        resp = state.get("_resp")
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def on_timeout():
+        if not state["done"] and not state["stop"] and not state["error"]:
+            msg = f"LM Studio request timed out after {timeout_sec:.0f}s."
+            logger.error("LM Studio timeout (model=%s, url=%s): %s", model, _url(base_url, "/chat/completions"), msg)
+            state["error"] = msg
+            close_active_resp()
+
+    watchdog = threading.Timer(timeout_sec, on_timeout)
+    watchdog.daemon = True
+    watchdog.start()
 
     def work():
+        url = _url(base_url, "/chat/completions")
         try:
-            payload = {"model": model, "messages": messages, "max_tokens": limit,
-                       "temperature": 0.1, "stream": True}
-            with _request(_url(base_url, "/chat/completions"), api_key, payload, timeout) as r:
+            payload = build_chat_payload(model, messages, limit, temperature=0.1, stream=True)
+            with _request(url, api_key, payload, timeout=min(timeout_sec, 60.0)) as r:
+                state["_resp"] = r
                 for raw in r:
                     if state["stop"]:
+                        close_active_resp()
                         break
+                    if time.time() - state["t_start"] > timeout_sec:
+                        raise TimeoutError(f"LM Studio request timed out after {timeout_sec:.0f}s.")
                     line = raw.decode("utf-8", "replace").strip()
                     if not line.startswith("data:"):
                         continue
                     chunk = line[5:].strip()
                     if chunk == "[DONE]":
                         break
-                    try:
-                        choice = json.loads(chunk)["choices"][0]
-                    except (ValueError, KeyError, IndexError):
-                        continue
-                    delta = choice.get("delta") or {}
-                    text, think = delta.get("content") or "", delta.get("reasoning_content") or ""
+                    parsed = _parse_sse_chunk(chunk)
+                    if parsed["error"]:
+                        raise RuntimeError(f"LM Studio stream error: {parsed['error']}")
+                    text, think = parsed["text"], parsed["reasoning"]
                     if text or think:
                         if state["t_first"] is None:
                             state["t_first"] = time.time()
                         state["tokens"] += 1
-                        state["content"] += text
-                        state["reasoning"] += think
-                    if choice.get("finish_reason"):
-                        state["finish"] = choice["finish_reason"]
+                        state["_raw_content"] += text
+                        vis_text, inline_think = strip_think_tags(state["_raw_content"])
+                        state["content"] = vis_text
+                        if think:
+                            state["reasoning"] += think
+                        elif inline_think and not state["reasoning"]:
+                            state["reasoning"] = inline_think
+                    if parsed["finish"]:
+                        state["finish"] = parsed["finish"]
         except urllib.error.HTTPError as e:
             try:
                 detail = e.read().decode("utf-8", "replace")[:500]
             except Exception:  # noqa: BLE001
                 detail = ""
-            state["error"] = f"HTTP {e.code}: {detail}"
+            err_msg = f"HTTP {e.code}: {detail}"
+            logger.error("LM Studio HTTP error (%s, model=%s): %s", url, model, err_msg)
+            if not state["error"]:
+                state["error"] = err_msg
+        except (TimeoutError, socket.timeout) as e:
+            err_msg = f"LM Studio request timed out after {timeout_sec:.0f}s ({e})."
+            logger.error("LM Studio socket timeout (%s, model=%s): %s", url, model, err_msg)
+            if not state["error"]:
+                state["error"] = err_msg
+        except urllib.error.URLError as e:
+            err_msg = f"LM Studio connection error ({url}): {e.reason}"
+            logger.error("LM Studio URL error: %s", err_msg)
+            if not state["error"]:
+                state["error"] = err_msg
         except Exception as e:  # noqa: BLE001
-            state["error"] = str(e)
+            if state["stop"]:
+                logger.info("LM Studio stream stopped by user.")
+            else:
+                logger.error("LM Studio unexpected error (%s, model=%s): %s", url, model, e)
+                if not state["error"]:
+                    state["error"] = str(e)
         finally:
+            watchdog.cancel()
+            state["_resp"] = None
             state["t_end"] = time.time()
             state["done"] = True
 

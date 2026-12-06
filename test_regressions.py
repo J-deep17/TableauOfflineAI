@@ -250,6 +250,315 @@ class TestRegressions(unittest.TestCase):
 
         root.destroy()
 
+    def test_no_raw_table_dump_and_norm_series_and_null_pk_merge(self):
+        orders = pd.DataFrame({
+            "Order ID": [f"O{i}" for i in range(40)],
+            "Region ID": ["1E5" if i % 2 == 0 else "R2" for i in range(40)],
+            "Sales": [10.0 + i for i in range(40)],
+        })
+        # Small 15-row lookup table with 2 NaN keys + unique non-null keys
+        regions = pd.DataFrame({
+            "Region ID": ["1E5", "R2"] + [f"R{i}" for i in range(3, 14)] + [None, None],
+            "Region Name": ["East", "West"] + [f"SENTINEL_ROW_{i}" for i in range(3, 14)] + ["Blank1", "Blank2"],
+        })
+        res = R.detect_all_relationships({"Orders": orders, "Regions": regions})
+        facts, _ = engine.build_facts({"Orders": orders, "Regions": regions}, res["tree"], "sales by region", max_chars=2500)
+        # Must NOT dump full 15-row table or later sentinel rows
+        self.assertNotIn("all 15 rows", facts)
+        self.assertNotIn("SENTINEL_ROW_13", facts)
+        # Must ALWAYS retain schema metadata & max 3 sample rows
+        self.assertIn("TABLES, FIELDS & SAMPLE ROWS", facts)
+        self.assertLessEqual(facts.count("Sample:"), 6)
+
+        # norm_series must preserve scientific-looking string IDs and floats
+        ns = engine.norm_series(pd.Series(["1E5", "1.2", "007"]))
+        self.assertEqual(list(ns), ["1e5", "1.2", "7"])
+
+        # build_merged must still merge Regions despite 2 NaN keys in Regions
+        merged, _order = engine.build_merged({"Orders": orders, "Regions": regions}, res["tree"])
+        self.assertIn("Region Name", merged.columns)
+
+    def test_exact_uniqueness_cardinality_and_join_comparison(self):
+        # 98% unique column (2 duplicates out of 100) must NOT be treated as a unique Primary Key
+        dups = pd.DataFrame({
+            "Customer ID": [f"C{i}" for i in range(98)] + ["C0", "C1"],
+            "Segment": ["Consumer"] * 100,
+        })
+        prof = R.profile_table("Customers", dups)
+        self.assertEqual(prof["primary_keys"], [])
+        self.assertIn("Customer ID", prof["foreign_keys"])
+
+        # Partial overlap 1:M -> Logical vs Physical Join analysis populated
+        orders = pd.DataFrame({
+            "Order ID": [f"O{i % 50}" for i in range(150)],
+            "Sales": [25.0] * 150,
+        })
+        returns = pd.DataFrame({
+            "Order ID": [f"O{i}" for i in range(0, 50, 5)] + ["O999"],
+            "Returned": ["Yes"] * 11,
+        })
+        res = R.detect_all_relationships({"Orders": orders, "Returns": returns})
+        self.assertEqual(len(res["tree"]), 1)
+        edge = res["tree"][0]
+        self.assertEqual(edge["Cardinality"], "ONE-to-MANY")
+        self.assertIn("Recommended Model", edge)
+        self.assertIn("Logical Relationship", edge["Recommended Model"])
+        self.assertIn("Inner Join", edge["Join Comparison"])
+        self.assertIn("Left Join", edge["Join Comparison"])
+        self.assertIn("Full Outer", edge["Join Comparison"])
+
+        # 1:1 cardinality
+        a = pd.DataFrame({"Employee ID": [f"E{i}" for i in range(10)], "Name": [f"N{i}" for i in range(10)]})
+        b = pd.DataFrame({"Employee ID": [f"E{i}" for i in range(10)], "Badge": [f"B{i}" for i in range(10)]})
+        res11 = R.detect_all_relationships({"Emp": a, "Badge": b})
+        self.assertEqual(res11["tree"][0]["Cardinality"], "ONE-to-ONE")
+        self.assertEqual(res11["tree"][0]["Directional Cardinality"], "1:1")
+
+        # M:M cardinality on shared ID
+        m1 = pd.DataFrame({"Order ID": ["O1", "O1", "O2", "O2", "O3"], "Tag": list("abcde")})
+        m2 = pd.DataFrame({"Order ID": ["O1", "O2", "O2", "O3", "O3"], "Note": list("vwxyz")})
+        resmm = R.detect_all_relationships({"M1": m1, "M2": m2})
+        self.assertEqual(resmm["tree"][0]["Cardinality"], "MANY-to-MANY")
+        self.assertEqual(resmm["tree"][0]["Directional Cardinality"], "M:M")
+
+    def test_loader_twb_twbx_and_percent_and_no_cost_sales(self):
+        import os
+        import tempfile
+        import zipfile
+        import loader
+
+        # Percent parsing and Cost * Qty protection
+        raw_df = pd.DataFrame([
+            ["Item", "Quantity", "Unit Cost", "Discount Rate"],
+            ["Widget", "2", "10.00", "15%"],
+            ["Gadget", "3", "20.00", "25%"],
+        ])
+        cleaned, _log = loader.clean_dataframe(raw_df, table_label="test")
+        self.assertNotIn("Total Sales", cleaned.columns)
+        self.assertAlmostEqual(cleaned["Discount Rate"].iloc[0], 0.15, places=4)
+
+        twb_xml = """<?xml version='1.0' encoding='utf-8' ?>
+<workbook>
+  <datasources>
+    <datasource name='Parameters'>
+      <column caption='Top N' datatype='integer' name='[Parameter 1]' param-domain-type='range' value='5' />
+    </datasource>
+    <datasource caption='Superstore' name='federated.1'>
+      <connection class='federated'>
+        <relation join='left' type='join'>
+          <clause type='join'>
+            <expression op='='>
+              <expression op='[Orders].[Order ID]' />
+              <expression op='[Returns].[Order ID]' />
+            </expression>
+          </clause>
+          <relation name='Orders' table='[Orders$]' type='table' />
+          <relation name='Returns' table='[Returns$]' type='table' />
+        </relation>
+        <metadata-records>
+          <metadata-record class='column'>
+            <local-name>[Order ID]</local-name>
+            <local-type>string</local-type>
+            <parent-name>[Orders]</parent-name>
+          </metadata-record>
+          <metadata-record class='column'>
+            <local-name>[Sales]</local-name>
+            <local-type>real</local-type>
+            <parent-name>[Orders]</parent-name>
+          </metadata-record>
+          <metadata-record class='column'>
+            <local-name>[Returned]</local-name>
+            <local-type>string</local-type>
+            <parent-name>[Returns]</parent-name>
+          </metadata-record>
+        </metadata-records>
+      </connection>
+      <column caption='Profit Ratio' datatype='real' name='[Calculation_111]' role='measure' type='quantitative'>
+        <calculation class='tableau' formula='SUM([Profit]) / SUM([Sales])' />
+      </column>
+      <column caption='Double Ratio' datatype='real' name='[Calculation_222]' role='measure' type='quantitative'>
+        <calculation class='tableau' formula='[Calculation_111] * 2' />
+      </column>
+      <_.fcp.ObjectModelEncapsulateLegacy.true...object-graph>
+        <objects>
+          <object caption='Orders' id='obj_1' />
+          <object caption='People' id='obj_2' />
+        </objects>
+        <relationships>
+          <relationship>
+            <expression op='='>
+              <expression op='[Region]' />
+              <expression op='[Region]' />
+            </expression>
+            <first-end-point object-id='obj_1' />
+            <second-end-point object-id='obj_2' />
+          </relationship>
+        </relationships>
+      </_.fcp.ObjectModelEncapsulateLegacy.true...object-graph>
+    </datasource>
+  </datasources>
+  <worksheets>
+    <worksheet name='Sales Overview' />
+  </worksheets>
+</workbook>
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            twb_path = os.path.join(tmpdir, "sample.twb")
+            with open(twb_path, "w", encoding="utf-8") as f:
+                f.write(twb_xml)
+
+            wb = loader.parse_tableau_workbook(twb_path)
+            self.assertEqual(wb["worksheets"], ["Sales Overview"])
+            self.assertEqual(wb["parameters"][0]["name"], "Top N")
+            ds = wb["datasources"][0]
+            self.assertEqual(ds["joins"][0]["join_type"], "LEFT")
+            self.assertEqual(ds["joins"][0]["on"], [("Order ID", "Order ID")])
+            self.assertEqual(ds["logical_relationships"][0]["left_table"], "Orders")
+            self.assertEqual(ds["logical_relationships"][0]["right_table"], "People")
+            calcs = {c["name"]: c["formula"] for c in ds["calculated_fields"]}
+            self.assertEqual(calcs["Double Ratio"], "[Profit Ratio] * 2")
+
+            twb_tables = loader.smart_load_file(twb_path)
+            self.assertTrue(any(t["name"] == "Orders" and t.get("is_schema_only") for t in twb_tables))
+
+            # Now test .twbx containing both sample.twb and embedded Data/Orders.csv
+            twbx_path = os.path.join(tmpdir, "packaged.twbx")
+            with zipfile.ZipFile(twbx_path, "w") as zf:
+                zf.writestr("sample.twb", twb_xml)
+                zf.writestr("Data/Orders.csv", "Order ID,Region,Sales\nO1,West,100\nO2,East,200\n")
+
+            twbx_tables = loader.smart_load_file(twbx_path)
+            orders_entry = next(t for t in twbx_tables if t["name"] == "Orders")
+            self.assertEqual(len(orders_entry["df"]), 2)
+            self.assertIn("workbook_info", orders_entry)
+
+    def test_llm_payload_sse_error_think_strip_and_timeout(self):
+        import io
+        import time
+        from unittest import mock
+        import llm
+
+        self.assertEqual(llm._normalize_base_url("http://localhost:1234"), "http://localhost:1234/v1")
+        self.assertEqual(llm._normalize_base_url("http://localhost:1234/v1/"), "http://localhost:1234/v1")
+
+        payload = llm.build_chat_payload("qwen-local", [{"role": "user", "content": "hi"}], 1200)
+        self.assertEqual(payload["model"], "qwen-local")
+        self.assertEqual(payload["max_tokens"], 1200)
+        self.assertTrue(payload["stream"])
+
+        err_parsed = llm._parse_sse_chunk('{"error": {"message": "Context length exceeded"}}')
+        self.assertEqual(err_parsed["error"], "Context length exceeded")
+
+        vis, think = llm.strip_think_tags("<think>internal chain</think>\n### QUESTION\nTest")
+        self.assertEqual(vis, "### QUESTION\nTest")
+        self.assertEqual(think, "internal chain")
+
+        # Offline mock stream returning an SSE error object
+        fake_stream = io.BytesIO(b'data: {"error": {"message": "Model unloaded"}}\n\n')
+        fake_resp = mock.MagicMock()
+        fake_resp.__enter__.return_value = fake_stream
+        fake_resp.__exit__.return_value = False
+        with mock.patch("llm._request", return_value=fake_resp):
+            st = llm.start([{"role": "user", "content": "q"}], "http://localhost:1234", "", "m", 500, 10)
+            for _ in range(40):
+                if st["done"]:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(st["done"])
+            self.assertIn("Model unloaded", st["error"])
+
+    def test_lod_table_calc_ooo_facts_and_schema_summary(self):
+        import exam_formatter
+        df = pd.DataFrame({
+            "Order ID": ["O1", "O1", "O2", "O3", "O4", "O5"],
+            "Customer ID": ["C1", "C1", "C2", "C3", "C4", "C5"],
+            "Region": ["West", "West", "West", "East", "East", "East"],
+            "Sub-Category": ["Chairs", "Phones", "Binders", "Chairs", "Phones", "Paper"],
+            "Order Date": ["2023-01-10", "2023-01-10", "2023-02-15", "2023-03-01", "2024-01-05", "2024-02-01"],
+            "Sales": [200.0, 300.0, 150.0, 400.0, 50.0, 75.0],
+        })
+        facts, _ = engine.build_facts(
+            {"Orders": df}, [],
+            "What are the Top 2 Sub-Categories in West and average FIXED sales per customer with running total rank?"
+        )
+        self.assertIn("LOD MULTI-LEVEL FACTS", facts)
+        self.assertIn("FIXED [Customer ID]", facts)
+        self.assertIn("TABLE CALCULATION FACTS", facts)
+        self.assertIn("Running_Sum", facts)
+        self.assertIn("FILTERED CONTEXT ([Region] = 'West')", facts)
+        self.assertIn("TABLEAU ORDER OF OPERATIONS", facts)
+
+        # Schema summary rows before Solve
+        rows = engine.build_schema_summary_rows({"Orders": df}, {"tree": [], "profiles": {}, "union_candidates": {}})
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["rows"], 6)
+        self.assertEqual(rows[0]["cols"], 6)
+        self.assertIn("FK:", rows[0]["keys"])
+
+        # exam_formatter Order of Operations header + formula stop
+        md = (
+            "### CALCULATED FIELD\n"
+            "Field Name: Cust Sales\n"
+            "Formula:\n```tableau\n{ FIXED [Customer ID] : SUM([Sales]) }\n```\n\n"
+            "### ORDER OF OPERATIONS\n"
+            "Add [Region] to Context so it executes before FIXED LOD.\n\n"
+            "### EXAM TIP\nContext pills turn gray."
+        )
+        self.assertEqual(exam_formatter.extract_formula(md), "{ FIXED [Customer ID] : SUM([Sales]) }")
+
+    def test_ui_schema_summary_widget_smoke(self):
+        import TableauOfflineAI as app_mod
+        app = app_mod.App()
+        app.withdraw()
+        try:
+            df = pd.DataFrame({"Order ID": ["O1", "O2"], "Sales": [10.0, 20.0]})
+            app.all_tables["Orders"] = df
+            app.cleaning_reports["Orders"] = ["OK"]
+            app.table_meta["Orders"] = {"source_path": "orders.csv", "raw_shape": (2, 2), "clean_shape": (2, 2)}
+            app.tbl_list.insert("end", "Orders")
+            app.tbl_list.selection_set("end")
+            app._on_table_select()
+            children = app.schema_tv.get_children()
+            self.assertEqual(list(children), ["Orders"])
+            vals = app.schema_tv.item("Orders", "values")
+            self.assertEqual(vals[0], "Orders")
+            self.assertEqual(str(vals[2]), "2")
+
+            # Verify Exam Assistant chat input and Send/Solve button are never clipped off-screen
+            app.nb.select(1)
+            app.geometry("1180x680+50+50")
+            app.deiconify()
+            app.update_idletasks()
+            app.update()
+            win_bottom = app.winfo_rooty() + app.winfo_height()
+            self.assertGreater(app.q_txt.winfo_height(), 20)
+            self.assertLessEqual(app.q_txt.winfo_rooty() + app.q_txt.winfo_height(), win_bottom)
+            self.assertLessEqual(app.solve_btn.winfo_rooty() + app.solve_btn.winfo_height(), win_bottom)
+            self.assertLessEqual(app.status_lbl.winfo_rooty() + app.status_lbl.winfo_height(), win_bottom)
+        finally:
+            app.destroy()
+
+    def test_concise_tableau_guide_default(self):
+        orders = pd.DataFrame({
+            "Order ID": ["O1", "O2", "O3", "O4"],
+            "Customer ID": ["C1", "C1", "C2", "C2"],
+            "Sales": [10.0, 20.0, 30.0, 40.0],
+        })
+        customers = pd.DataFrame({
+            "Customer ID": ["C1", "C2"],
+            "Name": ["Alice", "Bob"],
+        })
+        res = R.detect_all_relationships({"Orders": orders, "Customers": customers})
+        short_guide = engine.guide_text(res["tree"], res["disconnected"], res["junction_tables"])
+        self.assertIn("Base table: Orders", short_guide)
+        self.assertIn("1. Drag Customers next to Orders", short_guide)
+        self.assertNotIn("Key Uniqueness:", short_guide)
+        self.assertNotIn("Logical vs Physical Join:", short_guide)
+        self.assertLessEqual(len(short_guide.splitlines()), 6)
+
+        long_guide = engine.guide_text(res["tree"], res["disconnected"], res["junction_tables"], detailed=True)
+        self.assertIn("Key Uniqueness:", long_guide)
+
 
 if __name__ == "__main__":
     unittest.main()

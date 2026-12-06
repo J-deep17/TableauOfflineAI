@@ -73,12 +73,9 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_NAME)
-        self.geometry("1240x800")
-        self.minsize(1000, 650)
-        try:
-            ttk.Style(self).theme_use("clam")
-        except tk.TclError:
-            pass
+        self.geometry("1180x740")
+        self.minsize(960, 600)
+        self._configure_styles()
         self.q = queue.Queue()
         self.all_tables = {}
         self.cleaning_reports = {}
@@ -93,9 +90,73 @@ class App(tk.Tk):
         self.last_facts = ""
         self.cfg = load_cfg()
         self.chat_history = []
+        self.schema_summary_visible = True
+        llm.configure_error_logging(LOG_PATH)
+        self._build_menu()
         self._build_ui()
+        self.bind("<Control-o>", lambda _e: self.add_files())
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._drain)
+
+    def _configure_styles(self):
+        style = ttk.Style(self)
+        for theme_name in ("vista", "winnative", "xpnative", "clam"):
+            if theme_name in style.theme_names():
+                try:
+                    style.theme_use(theme_name)
+                    break
+                except tk.TclError:
+                    continue
+        style.configure(".", font=("Segoe UI", 9))
+        style.configure("TLabel", font=("Segoe UI", 9))
+        style.configure("TButton", font=("Segoe UI", 9), padding=(8, 4))
+        style.configure("TLabelframe.Label", font=("Segoe UI", 9, "bold"), foreground="#1f2328")
+        style.configure("TNotebook.Tab", font=("Segoe UI", 9), padding=(12, 5))
+        style.configure("Treeview", font=("Segoe UI", 9), rowheight=24)
+        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
+        style.configure("Status.TLabel", font=("Segoe UI", 9), foreground="#323130")
+
+    def _build_menu(self):
+        menubar = tk.Menu(self)
+
+        file_menu = tk.Menu(menubar, tearoff=0)
+        file_menu.add_command(label="Add Data / Workbook Files...", accelerator="Ctrl+O", command=self.add_files)
+        file_menu.add_command(label="Save Transcript...", command=self.save_chat)
+        file_menu.add_command(label="Export Drag Guide...", command=lambda: self._save_text(self.guide_txt.get("1.0", "end"), "tableau_guide.txt"))
+        file_menu.add_separator()
+        file_menu.add_command(label="Exit", command=self._on_close)
+        menubar.add_cascade(label="File", menu=file_menu)
+
+        edit_menu = tk.Menu(menubar, tearoff=0)
+        edit_menu.add_command(label="Copy Latest Answer", command=lambda: self._copy(self._answer_text()))
+        edit_menu.add_command(label="Copy Steps Only", command=self._copy_steps)
+        edit_menu.add_command(label="Copy Formula", command=self._copy_formula)
+        edit_menu.add_separator()
+        edit_menu.add_command(label="Clear Conversation", command=self.clear_chat)
+        menubar.add_cascade(label="Edit", menu=edit_menu)
+
+        view_menu = tk.Menu(menubar, tearoff=0)
+        view_menu.add_command(label="Data Model", command=lambda: self.nb.select(0))
+        view_menu.add_command(label="Exam Assistant", command=lambda: self.nb.select(1))
+        view_menu.add_command(label="Formula Reference", command=lambda: self.nb.select(3))
+        view_menu.add_command(label="Settings", command=lambda: self.nb.select(2))
+        view_menu.add_separator()
+        view_menu.add_command(label="Verified Facts...", command=self.show_facts)
+        view_menu.add_command(label="Workbook Details (.twb/.twbx)...", command=self.show_workbook_inspector)
+        view_menu.add_command(label="Data Cleaning Log...", command=self.show_cleaning_log)
+        menubar.add_cascade(label="View", menu=view_menu)
+
+        help_menu = tk.Menu(menubar, tearoff=0)
+        help_menu.add_command(
+            label="About",
+            command=lambda: messagebox.showinfo(
+                APP_NAME,
+                f"{APP_NAME}\n\nOffline Tableau data-modeling and exam assistant powered by pandas and local LM Studio."
+            )
+        )
+        menubar.add_cascade(label="Help", menu=help_menu)
+
+        self.config(menu=menubar)
 
     def report_callback_exception(self, exc, val, tb):
         """Show (and log) any error inside a button/callback instead of failing silently."""
@@ -124,24 +185,51 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
-        root = ttk.Frame(self, padding=8)
-        root.pack(fill="both", expand=True)
+        # Pack bottom status bar FIRST so it is never clipped on smaller screens
+        status_bar = ttk.Frame(self, padding=(8, 3))
+        status_bar.pack(fill="x", side="bottom")
+        self.status_lbl = ttk.Label(status_bar, text="Ready", style="Status.TLabel")
+        self.status_lbl.pack(side="left")
+        self.metrics_lbl = ttk.Label(status_bar, text="", foreground="#5a5a5a", font=("Segoe UI", 9))
+        self.metrics_lbl.pack(side="right")
+        ttk.Separator(self, orient="horizontal").pack(fill="x", side="bottom")
 
-        left = ttk.LabelFrame(root, text="Your tables (selected = used)", padding=6)
-        left.pack(side="left", fill="y")
-        self.tbl_list = tk.Listbox(left, selectmode=tk.EXTENDED, exportselection=False, width=30, height=18,
-                                   font=("Segoe UI", 10))
-        self.tbl_list.pack(fill="both", expand=True)
+        main_pw = ttk.PanedWindow(self, orient="horizontal")
+        main_pw.pack(fill="both", expand=True, padx=6, pady=(6, 4))
+
+        # Left Pane: Dataset Explorer
+        left = ttk.LabelFrame(main_pw, text="Dataset Explorer (Selected = Active)", padding=6)
+        main_pw.add(left, weight=0)
+
+        list_frame = ttk.Frame(left)
+        list_frame.pack(fill="both", expand=True)
+        self.tbl_list = tk.Listbox(
+            list_frame, selectmode=tk.EXTENDED, exportselection=False, width=30, height=18,
+            font=("Segoe UI", 9), relief="solid", borderwidth=1, highlightthickness=0,
+            selectbackground="#0078d4", selectforeground="#ffffff"
+        )
+        tbl_sb = ttk.Scrollbar(list_frame, orient="vertical", command=self.tbl_list.yview)
+        self.tbl_list.configure(yscrollcommand=tbl_sb.set)
+        tbl_sb.pack(side="right", fill="y")
+        self.tbl_list.pack(side="left", fill="both", expand=True)
         self.tbl_list.bind("<<ListboxSelect>>", self._on_table_select)
-        ttk.Button(left, text="Add files...", command=self.add_files).pack(fill="x", pady=(8, 2))
-        ttk.Button(left, text="Preview selected", command=self.preview).pack(fill="x", pady=2)
-        ttk.Button(left, text="Cleaning log...", command=self.show_cleaning_log).pack(fill="x", pady=2)
-        ttk.Button(left, text="Remove selected", command=self.remove_selected).pack(fill="x", pady=2)
-        self.load_lbl = ttk.Label(left, text="Add CSV / Excel files to begin.", wraplength=220, foreground="#555")
-        self.load_lbl.pack(fill="x", pady=(8, 0))
 
-        right = ttk.Frame(root)
-        right.pack(side="left", fill="both", expand=True, padx=(8, 0))
+        btn_grid = ttk.Frame(left)
+        btn_grid.pack(fill="x", pady=(6, 2))
+        ttk.Button(btn_grid, text="Add Files...", command=self.add_files).pack(fill="x", pady=2)
+        ttk.Button(btn_grid, text="Preview Table...", command=self.preview).pack(fill="x", pady=2)
+        ttk.Button(btn_grid, text="Cleaning Log...", command=self.show_cleaning_log).pack(fill="x", pady=2)
+        ttk.Button(btn_grid, text="Remove Selected", command=self.remove_selected).pack(fill="x", pady=2)
+
+        self.load_lbl = ttk.Label(
+            left, text="Add CSV, Excel, .twb, or .twbx files to begin.",
+            wraplength=220, foreground="#5a5a5a", font=("Segoe UI", 9)
+        )
+        self.load_lbl.pack(fill="x", pady=(6, 0))
+
+        # Right Pane: Workspace Notebook
+        right = ttk.Frame(main_pw)
+        main_pw.add(right, weight=1)
         nb = ttk.Notebook(right)
         nb.pack(fill="both", expand=True)
         self.nb = nb
@@ -151,28 +239,27 @@ class App(tk.Tk):
         self._tab_cheats(nb)
         self._refresh_cheats()
 
-
     def _tab_model(self, nb):
         f = ttk.Frame(nb, padding=8)
-        nb.add(f, text="1. Data model")
+        nb.add(f, text="Data Model")
         top = ttk.Frame(f)
         top.pack(fill="x")
-        ttk.Button(top, text="Generate schema & drag guide", command=self.generate_schema).pack(side="left")
+        ttk.Button(top, text="Generate Schema & Guide", command=self.generate_schema).pack(side="left")
         ttk.Separator(top, orient="vertical").pack(side="left", fill="y", padx=8, pady=2)
-        ttk.Button(top, text="Fit to Screen", command=self.fit_to_screen).pack(side="left", padx=2)
-        ttk.Button(top, text="Zoom In (+)", width=11, command=self.zoom_in).pack(side="left", padx=2)
-        ttk.Button(top, text="Zoom Out (-)", width=11, command=self.zoom_out).pack(side="left", padx=2)
-        ttk.Button(top, text="Reset View", command=self.reset_view).pack(side="left", padx=2)
-        self.zoom_lbl = ttk.Label(top, text="100%", foreground="#444", width=8)
+        ttk.Button(top, text="Fit", width=6, command=self.fit_to_screen).pack(side="left", padx=2)
+        ttk.Button(top, text="Zoom +", width=8, command=self.zoom_in).pack(side="left", padx=2)
+        ttk.Button(top, text="Zoom -", width=8, command=self.zoom_out).pack(side="left", padx=2)
+        ttk.Button(top, text="100%", width=6, command=self.reset_view).pack(side="left", padx=2)
+        self.zoom_lbl = ttk.Label(top, text="100%", foreground="#5a5a5a", width=9)
         self.zoom_lbl.pack(side="left", padx=4)
-        self.model_lbl = ttk.Label(top, text="", foreground="#555")
-        self.model_lbl.pack(side="left", padx=10)
+        self.model_lbl = ttk.Label(top, text="", foreground="#323130")
+        self.model_lbl.pack(side="left", padx=8)
 
         pw = ttk.PanedWindow(f, orient="vertical")
         pw.pack(fill="both", expand=True, pady=(8, 0))
         cf = ttk.Frame(pw)
         pw.add(cf, weight=3)
-        self.canvas = tk.Canvas(cf, background="#f7f8fa", highlightthickness=0)
+        self.canvas = tk.Canvas(cf, background="#fafafa", highlightthickness=1, highlightbackground="#d1d5db")
         xs = ttk.Scrollbar(cf, orient="horizontal", command=self.canvas.xview)
         ys = ttk.Scrollbar(cf, orient="vertical", command=self.canvas.yview)
         self.canvas.configure(xscrollcommand=xs.set, yscrollcommand=ys.set)
@@ -185,42 +272,146 @@ class App(tk.Tk):
         self.canvas.bind("<MouseWheel>", self._on_canvas_mousewheel)
         self.canvas.bind("<Configure>", self._on_canvas_resize)
 
-        gf = ttk.LabelFrame(pw, text="Copyable drag guide", padding=6)
+        gf = ttk.LabelFrame(pw, text="Tableau Data Source Steps", padding=6)
         pw.add(gf, weight=2)
-        self.guide_txt = tk.Text(gf, height=8, wrap="word", font=("Consolas", 10))
+        self.guide_txt = tk.Text(gf, height=8, wrap="word", font=("Consolas", 9),
+                                 relief="solid", borderwidth=1, highlightthickness=0)
         self.guide_txt.pack(fill="both", expand=True)
         bf = ttk.Frame(gf)
         bf.pack(fill="x", pady=(6, 0))
-        ttk.Button(bf, text="Copy guide", command=lambda: self._copy(self.guide_txt.get("1.0", "end").strip())).pack(side="left")
-        ttk.Button(bf, text="Save guide...", command=lambda: self._save_text(self.guide_txt.get("1.0", "end"), "tableau_guide.txt")).pack(side="left", padx=6)
+        ttk.Button(bf, text="Copy Guide", command=lambda: self._copy(self.guide_txt.get("1.0", "end").strip())).pack(side="left")
+        ttk.Button(bf, text="Save Guide...", command=lambda: self._save_text(self.guide_txt.get("1.0", "end"), "tableau_guide.txt")).pack(side="left", padx=6)
+        self.detailed_guide_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            bf, text="Show detailed reasons",
+            variable=self.detailed_guide_var,
+            command=self._refresh_guide_only
+        ).pack(side="right")
 
     def _tab_ask(self, nb):
-        f = ttk.Frame(nb, padding=10)
-        nb.add(f, text="2. Ask & Chat Assistant")
+        f = ttk.Frame(nb, padding=8)
+        nb.add(f, text="Exam Assistant")
 
-        # Top Header Bar with Clear Conversation & Save Chat
-        top_bar = ttk.Frame(f)
-        top_bar.pack(fill="x", pady=(0, 4))
+        # 1. TOP: Compact Collapsible Schema Summary (tables, join keys, row counts before Solve)
+        self.schema_sum_frame = ttk.LabelFrame(f, text="Active Schema Summary", padding=6)
+        self.schema_sum_frame.pack(side="top", fill="x", pady=(0, 6))
+
+        sum_hdr = ttk.Frame(self.schema_sum_frame)
+        sum_hdr.pack(fill="x")
+        self.schema_sum_lbl = ttk.Label(
+            sum_hdr,
+            text="No tables selected. Add CSV, Excel, or .twb/.twbx files in Dataset Explorer.",
+            foreground="#5a5a5a", font=("Segoe UI", 9, "bold")
+        )
+        self.schema_sum_lbl.pack(side="left")
+        self.wb_inspect_btn = ttk.Button(
+            sum_hdr, text="Workbook Details...",
+            command=self.show_workbook_inspector, state="disabled"
+        )
+        self.wb_inspect_btn.pack(side="right", padx=(4, 0))
+        self.schema_toggle_btn = ttk.Button(
+            sum_hdr, text="Hide", width=8,
+            command=self._toggle_schema_summary
+        )
+        self.schema_toggle_btn.pack(side="right", padx=4)
+
+        self.schema_sum_body = ttk.Frame(self.schema_sum_frame)
+        self.schema_sum_body.pack(fill="x", pady=(4, 0))
+
+        tv_wrap = ttk.Frame(self.schema_sum_body)
+        tv_wrap.pack(fill="x")
+        sum_cols = ("table", "role", "rows", "cols", "keys", "joins")
+        self.schema_tv = ttk.Treeview(tv_wrap, columns=sum_cols, show="headings", height=3)
+        self.schema_tv.heading("table", text="Table")
+        self.schema_tv.heading("role", text="Role")
+        self.schema_tv.heading("rows", text="Rows")
+        self.schema_tv.heading("cols", text="Cols")
+        self.schema_tv.heading("keys", text="Primary / Foreign Keys")
+        self.schema_tv.heading("joins", text="Detected Join Keys & Cardinality")
+
+        self.schema_tv.column("table", width=135, anchor="w")
+        self.schema_tv.column("role", width=90, anchor="w")
+        self.schema_tv.column("rows", width=70, anchor="e")
+        self.schema_tv.column("cols", width=44, anchor="e")
+        self.schema_tv.column("keys", width=190, anchor="w")
+        self.schema_tv.column("joins", width=310, anchor="w")
+
+        sum_ysb = ttk.Scrollbar(tv_wrap, orient="vertical", command=self.schema_tv.yview)
+        self.schema_tv.configure(yscrollcommand=sum_ysb.set)
+        sum_ysb.pack(side="right", fill="y")
+        self.schema_tv.pack(side="left", fill="x", expand=True)
+        self.schema_tv.bind("<Double-1>", self._on_schema_row_dblclick)
+
         ttk.Label(
-            top_bar,
-            text="Ask an exam question, or continue chatting if you are stuck anywhere on a step, formula, or filter.",
-            foreground="#475569", font=("Segoe UI", 10)
-        ).pack(side="left")
+            self.schema_sum_body,
+            text="Double-click a table row to inspect columns and insert [Field] names.",
+            foreground="#605e5c", font=("Segoe UI", 8)
+        ).pack(anchor="w", pady=(2, 0))
 
-        ttk.Button(top_bar, text="🗑️ Clear Conversation", command=self.clear_chat).pack(side="right")
-        ttk.Button(top_bar, text="💾 Save Chat...", command=self.save_chat).pack(side="right", padx=6)
-        ttk.Button(top_bar, text="🔍 Show Verified Facts", command=self.show_facts).pack(side="right", padx=6)
+        # 2. BOTTOM: Pack ChatGPT/Claude-style Prompt Composer FIRST so it is ALWAYS visible
+        composer_outer = tk.Frame(
+            f, background="#ffffff", highlightbackground="#b8c0cc",
+            highlightthickness=1, bd=0
+        )
+        composer_outer.pack(side="bottom", fill="x", pady=(6, 0))
 
-        # Central Chat Transcript Window
-        chat_frame = ttk.LabelFrame(f, text="Exam Conversation & Guide", padding=6)
-        chat_frame.pack(fill="both", expand=True, pady=(2, 4))
+        self.q_txt = tk.Text(
+            composer_outer, height=3, wrap="word", font=("Segoe UI", 10),
+            background="#ffffff", foreground="#1f2328", relief="flat",
+            borderwidth=0, highlightthickness=0, padx=10, pady=8
+        )
+        self.q_txt.pack(fill="x")
+        self.q_txt.bind("<Return>", self._on_chat_enter)
+        self.q_txt.bind("<Control-Return>", lambda _e: (self.solve(), "break")[1])
 
-        text_cont = ttk.Frame(chat_frame)
+        composer_bar = tk.Frame(composer_outer, background="#f6f8fa", padx=8, pady=5)
+        composer_bar.pack(fill="x")
+        tk.Frame(composer_outer, background="#e5e7eb", height=1).pack(fill="x", before=composer_bar)
+
+        quick_prompts = [
+            ("Shelf Placement", "Where exactly do I drag each field on the Tableau canvas?"),
+            ("Formula", "What is the exact Calculated Field formula for this task?"),
+            ("Fix Error", "I got an error in Tableau while following these steps. How do I fix it?"),
+            ("Explain", "Can you explain the steps, LOD/table calc settings, and filter order in detail?"),
+        ]
+        for label, q_text in quick_prompts:
+            ttk.Button(
+                composer_bar, text=label,
+                command=lambda qt=q_text: self._send_quick_prompt(qt)
+            ).pack(side="left", padx=(0, 4))
+
+        ttk.Label(
+            composer_bar, text="Enter to send | Shift+Enter for newline",
+            foreground="#605e5c", background="#f6f8fa", font=("Segoe UI", 8)
+        ).pack(side="left", padx=6)
+
+        self.solve_btn = ttk.Button(composer_bar, text="Send / Solve", width=13, command=self.solve)
+        self.solve_btn.pack(side="right")
+        self.stop_btn = ttk.Button(composer_bar, text="Stop", width=7, command=self.stop, state="disabled")
+        self.stop_btn.pack(side="right", padx=(0, 6))
+        self.pbar = ttk.Progressbar(composer_bar, maximum=1000, mode="determinate", length=140)
+        self.pbar.pack(side="right", padx=(0, 8))
+
+        # 3. MIDDLE: ChatGPT/Claude-style Conversation Stream (expands to fill remaining space)
+        chat_wrap = ttk.Frame(f)
+        chat_wrap.pack(fill="both", expand=True)
+
+        tb_bar = ttk.Frame(chat_wrap)
+        tb_bar.pack(fill="x", pady=(0, 4))
+        ttk.Button(tb_bar, text="New Chat", command=self.clear_chat).pack(side="left")
+        ttk.Button(tb_bar, text="Copy Answer", command=lambda: self._copy(self._answer_text())).pack(side="left", padx=(6, 0))
+        ttk.Button(tb_bar, text="Copy Steps", command=self._copy_steps).pack(side="left", padx=4)
+        ttk.Button(tb_bar, text="Copy Formula", command=self._copy_formula).pack(side="left", padx=4)
+        ttk.Button(tb_bar, text="Save...", command=self.save_chat).pack(side="right")
+        ttk.Button(tb_bar, text="Verified Facts...", command=self.show_facts).pack(side="right", padx=4)
+
+        text_cont = tk.Frame(chat_wrap, background="#ffffff", highlightbackground="#d1d5db", highlightthickness=1)
         text_cont.pack(fill="both", expand=True)
 
         self.ans_txt = tk.Text(
             text_cont, wrap="word", font=("Segoe UI", 10), state="disabled",
-            background="#ffffff", foreground="#1e293b", relief="flat", padx=12, pady=10
+            background="#ffffff", foreground="#1f2328", relief="flat",
+            borderwidth=0, highlightthickness=0, padx=16, pady=12
         )
         exam_formatter.configure_exam_tags(self.ans_txt)
         ans_sb = ttk.Scrollbar(text_cont, orient="vertical", command=self.ans_txt.yview)
@@ -228,71 +419,19 @@ class App(tk.Tk):
         ans_sb.pack(side="right", fill="y")
         self.ans_txt.pack(side="left", fill="both", expand=True)
 
-        # Initial greeting in chat transcript
         self.ans_txt.config(state="normal")
-        self.ans_txt.insert("end", "👋 Welcome to Tableau Exam Helper!\n\n", ("h_task",))
+        self.ans_txt.insert("end", "Tableau Practical Exam Assistant\n\n", ("h_task",))
         self.ans_txt.insert(
             "end",
-            "Type your practical exam task below to get verified fields, shelves, steps, and expected results.\n"
-            "If you are stuck on any step or get an error in Tableau, ask follow-up questions to continue chatting.\n"
-            "Use '🗑️ Clear Conversation' whenever you want to begin a fresh task.\n\n"
-            + "─" * 70 + "\n",
+            "Ask any Tableau practical exam question below (charts, LOD expressions, table calculations, filters, or joins).\n"
+            "All numbers and fields are verified against your active tables with pandas before answering.\n\n"
+            + "─" * 72 + "\n",
             ("base",)
         )
         self.ans_txt.config(state="disabled")
 
-        # Chat Action / Quick-Copy Bar
-        copy_bar = ttk.Frame(chat_frame)
-        copy_bar.pack(fill="x", pady=(4, 2))
-        ttk.Button(copy_bar, text="📋 Copy Latest Answer", command=lambda: self._copy(self._answer_text())).pack(side="left")
-        ttk.Button(copy_bar, text="🔢 Copy Steps Only", command=self._copy_steps).pack(side="left", padx=4)
-        ttk.Button(copy_bar, text="🧮 Copy Formula", command=self._copy_formula).pack(side="left", padx=4)
-        self.check_lbl = ttk.Label(copy_bar, text="", wraplength=550, font=("Segoe UI", 9))
-        self.check_lbl.pack(side="right", padx=4)
-
-        # Quick Follow-Up Chips (when student is stuck)
-        chips_frame = ttk.Frame(f)
-        chips_frame.pack(fill="x", pady=(2, 4))
-        ttk.Label(chips_frame, text="Stuck? Quick follow-up:", foreground="#64748b", font=("Segoe UI", 9, "italic")).pack(side="left", padx=(0, 6))
-
-        quick_prompts = [
-            ("Where to drag?", "Where exactly do I drag each field on the Tableau canvas?"),
-            ("Show Formula", "What is the exact Calculated Field formula for this task?"),
-            ("Fix Error", "I got an error in Tableau while following these steps. How do I fix it?"),
-            ("Explain Details", "Can you explain the steps and shelf selections in more detail?"),
-        ]
-        for label, q_text in quick_prompts:
-            ttk.Button(
-                chips_frame, text=label,
-                command=lambda qt=q_text: self._send_quick_prompt(qt)
-            ).pack(side="left", padx=2)
-
-        # Bottom Input Area
-        in_frame = ttk.Frame(f)
-        in_frame.pack(fill="x", pady=(2, 0))
-
-        self.q_txt = tk.Text(in_frame, height=3, wrap="word", font=("Segoe UI", 11), padx=8, pady=6)
-        self.q_txt.pack(fill="x", pady=(2, 4))
-        self.q_txt.bind("<Control-Return>", lambda _e: self.solve())
-
-        btn_row = ttk.Frame(in_frame)
-        btn_row.pack(fill="x")
-        self.solve_btn = ttk.Button(btn_row, text="⚡ Send Question / Follow-up", command=self.solve)
-        self.solve_btn.pack(side="left")
-        self.stop_btn = ttk.Button(btn_row, text="Stop", command=self.stop, state="disabled")
-        self.stop_btn.pack(side="left", padx=6)
-        ttk.Label(btn_row, text="(Press Ctrl+Enter to send)", foreground="#64748b", font=("Segoe UI", 9)).pack(side="left", padx=8)
-
-        # Progress indicator and status bar
-        self.pbar = ttk.Progressbar(in_frame, maximum=1000, mode="determinate")
-        self.pbar.pack(fill="x", pady=(4, 2))
-
-        stat_row = ttk.Frame(in_frame)
-        stat_row.pack(fill="x")
-        self.status_lbl = ttk.Label(stat_row, text="Ready.", foreground="#333", font=("Segoe UI", 10, "bold"))
-        self.status_lbl.pack(side="left")
-        self.metrics_lbl = ttk.Label(stat_row, text="", foreground="#64748b", font=("Segoe UI", 9))
-        self.metrics_lbl.pack(side="right")
+        self.check_lbl = ttk.Label(chat_wrap, text="", wraplength=900, font=("Segoe UI", 9))
+        self.check_lbl.pack(fill="x", pady=(4, 0))
 
     def _tab_settings(self, nb):
         f = ttk.Frame(nb, padding=14)
@@ -303,60 +442,60 @@ class App(tk.Tk):
         self.v_max = tk.StringVar(value=str(self.cfg["max_tokens"]))
         self.v_facts = tk.StringVar(value=str(self.cfg["facts_budget"]))
         self.v_to = tk.StringVar(value=str(self.cfg["timeout"]))
+
+        grp = ttk.LabelFrame(f, text="Local LM Studio Connection & Limits", padding=12)
+        grp.pack(fill="x", anchor="n")
         rows = [
-            ("LM Studio API address", self.v_url, "Default http://localhost:1234/v1"),
-            ("Model name", self.v_model, "Leave 'Auto-detect model' to use whichever model is loaded"),
-            ("API key", self.v_key, "Usually not needed locally"),
-            ("Max output tokens", self.v_max, "Reasoning models think before answering; 1800+ recommended (auto-retries with double)"),
-            ("Facts size (characters)", self.v_facts, "Lower this if LM Studio says the prompt is too long"),
-            ("Wait limit (seconds)", self.v_to, "Per query"),
+            ("LM Studio API URL", self.v_url, "Default: http://localhost:1234/v1"),
+            ("Model Name", self.v_model, "Use 'Auto-detect model' to pick the loaded model"),
+            ("API Key", self.v_key, "Optional for local LM Studio servers"),
+            ("Max Output Tokens", self.v_max, "Recommended: 1800+ for reasoning models"),
+            ("Facts Budget (chars)", self.v_facts, "Lower if the model context window is small"),
+            ("Request Timeout (sec)", self.v_to, "Maximum wait time per query"),
         ]
         for i, (label, var, hint) in enumerate(rows):
-            ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", pady=5)
-            ttk.Entry(f, textvariable=var, width=46).grid(row=i, column=1, padx=10, pady=5)
-            ttk.Label(f, text=hint, foreground="#666").grid(row=i, column=2, sticky="w")
-        bf = ttk.Frame(f)
-        bf.grid(row=len(rows), column=0, columnspan=3, sticky="w", pady=14)
-        ttk.Button(bf, text="Test connection", command=self.test_connection).pack(side="left")
-        ttk.Button(bf, text="Save settings", command=self._save_cfg).pack(side="left", padx=8)
-        self.conn_lbl = ttk.Label(f, text="", wraplength=900)
-        self.conn_lbl.grid(row=len(rows) + 1, column=0, columnspan=3, sticky="w")
+            ttk.Label(grp, text=label).grid(row=i, column=0, sticky="w", pady=5)
+            ttk.Entry(grp, textvariable=var, width=44).grid(row=i, column=1, padx=10, pady=5)
+            ttk.Label(grp, text=hint, foreground="#5a5a5a").grid(row=i, column=2, sticky="w")
+        bf = ttk.Frame(grp)
+        bf.grid(row=len(rows), column=0, columnspan=3, sticky="w", pady=(12, 4))
+        ttk.Button(bf, text="Test Connection", command=self.test_connection).pack(side="left")
+        ttk.Button(bf, text="Save Settings", command=self._save_cfg).pack(side="left", padx=8)
+        self.conn_lbl = ttk.Label(grp, text="", wraplength=880)
+        self.conn_lbl.grid(row=len(rows) + 1, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
     def _tab_cheats(self, nb):
-        f = ttk.Frame(nb, padding=10)
-        nb.add(f, text="Formula cheat sheet")
+        f = ttk.Frame(nb, padding=8)
+        nb.add(f, text="Formula Reference")
 
-        # Top Control Bar: Search and Category Filter
         top = ttk.Frame(f)
         top.pack(fill="x", pady=(0, 8))
 
-        ttk.Label(top, text="🔍 Search:", font=("Segoe UI", 10, "bold")).pack(side="left")
+        ttk.Label(top, text="Filter:", font=("Segoe UI", 9, "bold")).pack(side="left")
         self.cheat_search_var = tk.StringVar()
         self.cheat_search_var.trace_add("write", lambda *_: self._refresh_cheats())
         s_entry = ttk.Entry(top, textvariable=self.cheat_search_var, width=24)
         s_entry.pack(side="left", padx=(4, 12))
 
-        ttk.Label(top, text="Category:", font=("Segoe UI", 10, "bold")).pack(side="left")
+        ttk.Label(top, text="Category:", font=("Segoe UI", 9, "bold")).pack(side="left")
         self.cheat_cat_var = tk.StringVar(value=exam_formatter.FORMULA_CATEGORIES[0])
         cat_cb = ttk.Combobox(
             top, textvariable=self.cheat_cat_var, values=exam_formatter.FORMULA_CATEGORIES,
-            state="readonly", width=25
+            state="readonly", width=26
         )
         cat_cb.pack(side="left", padx=(4, 12))
         cat_cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_cheats())
 
         self.cheat_active_tbl_lbl = ttk.Label(
-            top, text="Active dataset: None", foreground="#475569", font=("Segoe UI", 9, "italic")
+            top, text="Active dataset: None", foreground="#5a5a5a", font=("Segoe UI", 9)
         )
         self.cheat_active_tbl_lbl.pack(side="left", padx=4)
 
-        ttk.Button(top, text="🔄 Check Active Table", command=self._refresh_cheats).pack(side="right")
+        ttk.Button(top, text="Validate Fields", command=self._refresh_cheats).pack(side="right")
 
-        # Main PanedWindow: Upper is Table, Lower is Preview & Copy Card
         pw = ttk.PanedWindow(f, orient="vertical")
         pw.pack(fill="both", expand=True)
 
-        # Upper Table Frame
         tree_frame = ttk.Frame(pw)
         pw.add(tree_frame, weight=3)
 
@@ -366,13 +505,13 @@ class App(tk.Tk):
         self.cheat_tv.heading("name", text="Formula Name")
         self.cheat_tv.heading("formula", text="Tableau Formula")
         self.cheat_tv.heading("status", text="Dataset Status / Compute Using")
-        self.cheat_tv.heading("purpose", text="When to Use (Exam Purpose)")
+        self.cheat_tv.heading("purpose", text="Usage")
 
-        self.cheat_tv.column("category", width=140, anchor="w")
-        self.cheat_tv.column("name", width=180, anchor="w")
+        self.cheat_tv.column("category", width=150, anchor="w")
+        self.cheat_tv.column("name", width=190, anchor="w")
         self.cheat_tv.column("formula", width=280, anchor="w")
         self.cheat_tv.column("status", width=240, anchor="w")
-        self.cheat_tv.column("purpose", width=380, anchor="w")
+        self.cheat_tv.column("purpose", width=360, anchor="w")
 
         ysb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.cheat_tv.yview)
         xsb = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.cheat_tv.xview)
@@ -385,36 +524,35 @@ class App(tk.Tk):
         self.cheat_tv.bind("<<TreeviewSelect>>", self._on_cheat_select)
         self.cheat_tv.bind("<Double-1>", lambda _e: self._copy_selected_formula())
 
-        # Lower Detail & Quick-Copy Card
-        card = ttk.LabelFrame(pw, text="Selected Formula Quick-Reference & Copy", padding=8)
+        card = ttk.LabelFrame(pw, text="Formula Details", padding=8)
         pw.add(card, weight=2)
 
         self.cf_name_lbl = ttk.Label(
-            card, text="Select a formula above to preview details and copy.",
-            font=("Segoe UI", 11, "bold"), foreground="#0f2d59"
+            card, text="Select a formula above to preview and copy.",
+            font=("Segoe UI", 10, "bold"), foreground="#1f2328"
         )
         self.cf_name_lbl.pack(anchor="w")
 
-        # Large readable formula box
         self.cf_box = tk.Text(
-            card, height=2, wrap="none", font=("Consolas", 11, "bold"),
-            background="#f8fafc", foreground="#0f172a", relief="solid", borderwidth=1, padx=8, pady=4
+            card, height=2, wrap="none", font=("Consolas", 10, "bold"),
+            background="#f5f5f5", foreground="#1f2328", relief="solid", borderwidth=1,
+            highlightthickness=0, padx=8, pady=4
         )
         self.cf_box.pack(fill="x", pady=(4, 4))
 
-        self.cf_purpose_lbl = ttk.Label(card, text="", wraplength=950, font=("Segoe UI", 10))
+        self.cf_purpose_lbl = ttk.Label(card, text="", wraplength=920, font=("Segoe UI", 9))
         self.cf_purpose_lbl.pack(anchor="w", pady=(0, 2))
 
-        self.cf_status_lbl = ttk.Label(card, text="", font=("Segoe UI", 10, "bold"))
+        self.cf_status_lbl = ttk.Label(card, text="", font=("Segoe UI", 9, "bold"))
         self.cf_status_lbl.pack(anchor="w", pady=(0, 6))
 
         c_btn_row = ttk.Frame(card)
         c_btn_row.pack(fill="x")
-        ttk.Button(c_btn_row, text="📋 Copy Formula", command=self._copy_selected_formula).pack(side="left")
-        ttk.Button(c_btn_row, text="📋 Copy with Steps (Create Calc Field)", command=self._copy_formula_with_steps).pack(side="left", padx=8)
+        ttk.Button(c_btn_row, text="Copy Formula", command=self._copy_selected_formula).pack(side="left")
+        ttk.Button(c_btn_row, text="Copy with Steps", command=self._copy_formula_with_steps).pack(side="left", padx=8)
         ttk.Label(
-            c_btn_row, text="Tip: Double-click any row above to immediately copy formula syntax.",
-            foreground="#64748b", font=("Segoe UI", 9)
+            c_btn_row, text="Double-click any row to copy formula syntax.",
+            foreground="#605e5c", font=("Segoe UI", 8)
         ).pack(side="right")
 
     def _refresh_cheats(self):
@@ -485,7 +623,7 @@ class App(tk.Tk):
         self.cf_box.insert("1.0", item["formula"])
         self.cf_purpose_lbl.config(text=f"Purpose: {item['purpose']}")
 
-        fg = "#15803d" if "✓" in status_badge else ("#b45309" if "⚠️" in status_badge else "#1d4ed8")
+        fg = "#107c10" if status_badge.startswith("Ready") else ("#8a4b00" if status_badge.startswith("Needs") else "#005a9e")
         self.cf_status_lbl.config(text=f"Dataset Compatibility: {status_badge}", foreground=fg)
 
     def _copy_selected_formula(self):
@@ -626,11 +764,11 @@ class App(tk.Tk):
         self.last_facts = ""
         self.ans_txt.config(state="normal")
         self.ans_txt.delete("1.0", "end")
-        self.ans_txt.insert("end", "👋 Conversation cleared.\nType a new exam task below to begin.\n\n" + "─" * 70 + "\n", ("base",))
+        self.ans_txt.insert("end", "Conversation cleared. Enter a new exam question below.\n\n" + "─" * 72 + "\n", ("base",))
         self.ans_txt.config(state="disabled")
         self.check_lbl.config(text="")
         self.metrics_lbl.config(text="")
-        self.status_lbl.config(text="Conversation cleared. Ready for new task.", foreground="#15803d")
+        self.status_lbl.config(text="Conversation cleared. Ready.", foreground="#107c10")
 
     def save_chat(self):
         """Export full conversation transcript to a text or markdown file."""
@@ -640,16 +778,162 @@ class App(tk.Tk):
             return
         self._save_text(text, "tableau_exam_chat.md")
 
+    def _on_chat_enter(self, event):
+        # Shift+Enter inserts a newline; plain Enter submits like ChatGPT/Claude
+        if event.state & 0x0001:
+            return None
+        self.solve()
+        return "break"
+
     def _send_quick_prompt(self, text):
         """Clickable quick chip: populate question box and send immediately."""
         self.q_txt.delete("1.0", "end")
         self.q_txt.insert("1.0", text)
         self.solve()
 
+    def _toggle_schema_summary(self):
+        if self.schema_summary_visible:
+            self.schema_sum_body.pack_forget()
+            self.schema_toggle_btn.config(text="Show")
+            self.schema_summary_visible = False
+        else:
+            self.schema_sum_body.pack(fill="x", pady=(4, 0))
+            self.schema_toggle_btn.config(text="Hide")
+            self.schema_summary_visible = True
+
+    def _active_workbook_infos(self):
+        infos = []
+        seen = set()
+        for name in self.selected_tables():
+            wb = self.table_meta.get(name, {}).get("workbook_info")
+            if wb:
+                key = wb.get("source_path") or wb.get("workbook_name")
+                if key not in seen:
+                    seen.add(key)
+                    infos.append(wb)
+        return infos
+
+    def _refresh_schema_summary(self):
+        if not hasattr(self, "schema_tv"):
+            return
+        for item in self.schema_tv.get_children():
+            self.schema_tv.delete(item)
+
+        sel_tables = self.selected_tables()
+        if not sel_tables:
+            self.schema_sum_lbl.config(
+                text="No tables selected. Add CSV, Excel, or .twb/.twbx files on the left.",
+                foreground="#475569"
+            )
+            self.wb_inspect_btn.config(state="disabled")
+            return
+
+        analysis = self.model_cache.get("analysis") or {}
+        rows = engine.build_schema_summary_rows(sel_tables, analysis, self.table_meta)
+        total_rows = sum(r["rows"] for r in rows)
+        join_count = len(analysis.get("tree", []))
+        wbs = self._active_workbook_infos()
+        wb_note = f" | {len(wbs)} Tableau workbook(s)" if wbs else ""
+
+        self.schema_sum_lbl.config(
+            text=f"{len(rows)} table(s) ready | {join_count} detected join(s) | {total_rows:,} total rows{wb_note}",
+            foreground="#15803d"
+        )
+        self.wb_inspect_btn.config(state="normal" if wbs else "disabled")
+
+        for r in rows:
+            self.schema_tv.insert("", "end", iid=r["table"], values=(
+                r["table"],
+                r["role"],
+                r["rows_display"],
+                r["cols"],
+                r["keys"],
+                r["joins"],
+            ))
+
+    def _on_schema_row_dblclick(self, _event=None):
+        sel = self.schema_tv.selection()
+        if not sel:
+            return
+        tname = sel[0]
+        df = self.all_tables.get(tname)
+        if df is None:
+            return
+        win = tk.Toplevel(self)
+        win.title(f"Columns & Types - {tname}")
+        win.geometry("620x420")
+        ttk.Label(
+            win,
+            text=f"{tname} ({len(df):,} rows x {len(df.columns)} cols) — Double-click a field to insert into question:",
+            font=("Segoe UI", 10, "bold"), padding=8
+        ).pack(anchor="w")
+        tv = ttk.Treeview(win, columns=("field", "type", "unique"), show="headings")
+        tv.heading("field", text="Exact Field Name")
+        tv.heading("type", text="Tableau Role / Type")
+        tv.heading("unique", text="Unique Values")
+        tv.column("field", width=230, anchor="w")
+        tv.column("type", width=180, anchor="w")
+        tv.column("unique", width=110, anchor="e")
+        for c in df.columns:
+            nun = df[c].nunique(dropna=True) if len(df) else 0
+            tv.insert("", "end", values=(str(c), engine._ttype(df[c]), f"{nun:,}"))
+        tv.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+        def insert_field(_e):
+            fsel = tv.selection()
+            if fsel:
+                fname = tv.item(fsel[0], "values")[0]
+                self.q_txt.insert("end", f"[{fname}] ")
+                win.destroy()
+
+        tv.bind("<Double-1>", insert_field)
+
+    def show_workbook_inspector(self):
+        wbs = self._active_workbook_infos()
+        if not wbs:
+            messagebox.showinfo(APP_NAME, "No .twb or .twbx workbook metadata loaded.")
+            return
+        win = tk.Toplevel(self)
+        win.title("Tableau Workbook Inspector (.twb / .twbx)")
+        win.geometry("860x540")
+        txt = tk.Text(win, wrap="word", font=("Consolas", 10), padx=10, pady=10)
+        txt.pack(fill="both", expand=True)
+        lines = []
+        for wb in wbs:
+            lines.append("=" * 72)
+            lines.append(f"WORKBOOK: {wb.get('workbook_name')}")
+            if wb.get("worksheets"):
+                lines.append("Worksheets: " + ", ".join(wb["worksheets"]))
+            if wb.get("embedded_data_files"):
+                lines.append("Embedded Data Files: " + ", ".join(wb["embedded_data_files"]))
+            for ds in wb.get("datasources", []):
+                lines.append("-" * 72)
+                lines.append(f"Data Source: {ds.get('caption')}")
+                for r in ds.get("logical_relationships", []):
+                    on_txt = ", ".join(f"[{a}] = [{b}]" for a, b in r.get("on", []))
+                    lines.append(f"  [Logical Noodle] {r['left_table']} <-> {r['right_table']} on {on_txt}")
+                for j in ds.get("joins", []):
+                    on_txt = ", ".join(f"[{a}] = [{b}]" for a, b in j.get("on", []))
+                    lines.append(f"  [Physical {j['join_type']} Join] {j['left_table']} <-> {j['right_table']} on {on_txt}")
+                for u in ds.get("unions", []):
+                    lines.append(f"  [Union] {u.get('name')}: {', '.join(u.get('tables', []))}")
+                if ds.get("calculated_fields"):
+                    lines.append("  Calculated Fields:")
+                    for cf in ds["calculated_fields"]:
+                        lines.append(f"    • [{cf['name']}] ({cf.get('role') or cf.get('datatype')}): {cf['formula']}")
+            if wb.get("parameters"):
+                lines.append("  Parameters:")
+                for p in wb["parameters"]:
+                    lines.append(f"    • [{p['name']}] ({p.get('datatype')}): {p.get('value')}")
+            lines.append("")
+        txt.insert("1.0", "\n".join(lines))
+        txt.config(state="disabled")
+
     def _on_table_select(self, _event=None):
         sel_tables = self.selected_tables()
         if sel_tables:
             self._auto_model(sel_tables)
+        self._refresh_schema_summary()
         self._refresh_cheats()
 
     def _set_progress(self, frac, text):
@@ -684,8 +968,13 @@ class App(tk.Tk):
     # ------------------------------------------------------------------ tables
     def add_files(self):
         paths = filedialog.askopenfilenames(
-            title="Select one or more data files",
-            filetypes=[("Data files", "*.csv *.xlsx *.xlsm *.xls"), ("All files", "*.*")])
+            title="Select data or Tableau workbook files",
+            filetypes=[
+                ("Data & Tableau files", "*.csv *.xlsx *.xlsm *.xls *.twb *.twbx"),
+                ("CSV & Excel files", "*.csv *.xlsx *.xlsm *.xls"),
+                ("Tableau workbooks", "*.twb *.twbx"),
+                ("All files", "*.*"),
+            ])
         if not paths:
             return
         self.load_lbl.config(text=f"Loading {len(paths)} file(s)...", foreground="#555")
@@ -722,6 +1011,8 @@ class App(tk.Tk):
                 "sheet_name": item.get("sheet_name"),
                 "raw_shape": item.get("raw_shape", df.shape),
                 "clean_shape": df.shape,
+                "is_schema_only": item.get("is_schema_only", False),
+                "workbook_info": item.get("workbook_info"),
             }
             self.tbl_list.insert("end", name)
             if not engine.is_doc_file(name):
@@ -750,6 +1041,7 @@ class App(tk.Tk):
                 text=f"{len(sel_tables)} table(s) loaded. Relationships mapped automatically.",
                 foreground="#15803d"
             )
+        self._refresh_schema_summary()
         self._refresh_cheats()
 
     def selected_tables(self):
@@ -770,6 +1062,7 @@ class App(tk.Tk):
             self.canvas.delete("all")
             self.guide_txt.delete("1.0", "end")
             self.model_lbl.config(text="")
+        self._refresh_schema_summary()
         self._refresh_cheats()
 
 
@@ -897,8 +1190,8 @@ class App(tk.Tk):
             pairs, tree = self._ensure_model(tables)
             self._show_model(tables, pairs, tree)
             self.model_lbl.config(
-                text=f"✓ Schema ready: {len(tree)} relationship(s) mapped.",
-                foreground="#15803d"
+                text=f"Schema ready: {len(tree)} relationship(s) mapped.",
+                foreground="#107c10"
             )
         except Exception as e:  # noqa: BLE001
             messagebox.showerror(APP_NAME, f"Could not generate schema:\n{e}")
@@ -982,14 +1275,28 @@ class App(tk.Tk):
         if self.is_fit_mode and self.current_model and self.current_model[0]:
             self.after_idle(self.fit_to_screen)
 
+    def _refresh_guide_only(self):
+        if not self.current_model or not self.current_model[0]:
+            return
+        tables, tree = self.current_model
+        analysis = self.model_cache.get("analysis", {})
+        disconnected = analysis.get("disconnected", {})
+        junction_tables = analysis.get("junction_tables", {})
+        detailed = bool(getattr(self, "detailed_guide_var", None) and self.detailed_guide_var.get())
+        guide = (
+            engine.guide_text(tree, disconnected, junction_tables, detailed=detailed)
+            if len(tables) > 1
+            else "Only one table selected. No relationship is needed."
+        )
+        self.guide_txt.delete("1.0", "end")
+        self.guide_txt.insert("1.0", guide)
+
     def _show_model(self, tables, pairs, tree):
         self.current_model = (tables, tree)
         analysis = self.model_cache.get("analysis", {})
         disconnected = analysis.get("disconnected", {})
         junction_tables = analysis.get("junction_tables", {})
-        guide = engine.guide_text(tree, disconnected, junction_tables) if len(tables) > 1 else "Only one table selected. No relationship is needed."
-        self.guide_txt.delete("1.0", "end")
-        self.guide_txt.insert("1.0", guide)
+        self._refresh_guide_only()
 
         conf_count = sum(1 for p in tree if p.get("Status") == "Confirmed" or p.get("Confidence", 1.0) >= 0.70)
         unc_count = sum(1 for p in tree if p.get("Status") != "Confirmed" and p.get("Confidence", 1.0) < 0.70)
@@ -1075,7 +1382,7 @@ class App(tk.Tk):
             line_w = max(1.5, 2.5 * scale)
 
             is_confirmed = p.get("Status") == "Confirmed" or p.get("Confidence", 1.0) >= 0.70
-            line_color = "#2563eb" if is_confirmed else "#d97706"
+            line_color = "#0067c0" if is_confirmed else "#9a5700"
             dash_pattern = None if is_confirmed else (5, 3)
 
             if dash_pattern:
@@ -1092,7 +1399,15 @@ class App(tk.Tk):
                 col_a = str(p.get("Field A", ""))
                 col_b = str(p.get("Field B", ""))
 
-            card_short = "1:1" if p.get("Cardinality") == "ONE-to-ONE" else ("1:M" if p.get("Cardinality") == "ONE-to-MANY" else "M:M")
+            card_short = p.get("Directional Cardinality") or (
+                "1:1" if p.get("Cardinality") == "ONE-to-ONE" else ("1:M" if p.get("Cardinality") == "ONE-to-MANY" else "M:M")
+            )
+            if left != a:
+                col_a, col_b = col_b, col_a
+                if card_short == "1:M":
+                    card_short = "M:1"
+                elif card_short == "M:1":
+                    card_short = "1:M"
             lbl_txt = f"{col_a} = {col_b} ({card_short})"
             if len(lbl_txt) > 42:
                 lbl_txt = lbl_txt[:39] + "..."
@@ -1101,16 +1416,16 @@ class App(tk.Tk):
             pill_hh = max(9 * scale, 13 * scale)
 
             if is_confirmed:
-                pill_bg = "#eff6ff"
-                pill_outline = "#93c5fd"
-                pill_txt_color = "#1e40af"
+                pill_bg = "#f3f7fc"
+                pill_outline = "#9ec5e8"
+                pill_txt_color = "#004578"
             else:
-                pill_bg = "#fef3c7"
-                pill_outline = "#fcd34d"
-                pill_txt_color = "#92400e"
+                pill_bg = "#fdf6eb"
+                pill_outline = "#e0b36a"
+                pill_txt_color = "#7a4400"
 
             c.create_rectangle(mid - pill_hw, ly - pill_hh, mid + pill_hw, ly + pill_hh,
-                               fill=pill_bg, outline=pill_outline, width=max(1.0, 1.2 * scale))
+                               fill=pill_bg, outline=pill_outline, width=max(1.0, 1.0 * scale))
             c.create_text(mid, ly, text=lbl_txt, font=rel_font, fill=pill_txt_color)
 
         # Draw table cards
@@ -1125,29 +1440,28 @@ class App(tk.Tk):
             is_disc = n in disconnected
             is_bridge = n in junction_tables
 
-            # Card background colors based on status
             if is_union:
-                head_bg = "#fef3c7"
-                head_text_color = "#92400e"
-                border_color = "#f59e0b"
-                badge = "[Union Candidate]"
+                head_bg = "#fdf6eb"
+                head_text_color = "#7a4400"
+                border_color = "#c58b32"
+                badge = "[Union]"
             elif is_disc:
                 head_bg = "#f3f4f6"
                 head_text_color = "#4b5563"
-                border_color = "#9ca3af"
+                border_color = "#b0b7c0"
                 badge = "[Disconnected]"
             elif is_bridge:
-                head_bg = "#f0fdf4"
-                head_text_color = "#166534"
-                border_color = "#22c55e"
-                badge = "[Bridge Table]"
+                head_bg = "#eef7ee"
+                head_text_color = "#107c10"
+                border_color = "#5ca65c"
+                badge = "[Bridge]"
             else:
-                head_bg = "#dce8f7"
-                head_text_color = "#1e334c"
-                border_color = "#8a96a5"
+                head_bg = "#e8f1fa"
+                head_text_color = "#1b3a57"
+                border_color = "#9aa6b5"
                 badge = ""
 
-            card_border_w = max(1.0, 1.5 * scale)
+            card_border_w = max(1.0, 1.0 * scale)
             c.create_rectangle(x, y, x + cw, y + ch, fill="white", outline=border_color, width=card_border_w)
             c.create_rectangle(x, y, x + cw, y + head_h, fill=head_bg, outline=border_color, width=card_border_w)
 
@@ -1243,7 +1557,9 @@ class App(tk.Tk):
         self.check_lbl.config(text="")
         self.metrics_lbl.config(text="")
         self._set_progress(0.02, "Thinking...")
-        threading.Thread(target=self._solve_worker, args=(question, tables, cfg), daemon=True).start()
+        wb_infos = self._active_workbook_infos()
+        history_snapshot = list(self.chat_history)
+        threading.Thread(target=self._solve_worker, args=(question, tables, cfg, wb_infos, history_snapshot), daemon=True).start()
 
     def stop(self):
         self.stopped = True
@@ -1260,14 +1576,17 @@ class App(tk.Tk):
             time.sleep(0.25)
         return state
 
-    def _solve_worker(self, question, tables, cfg):
+    def _solve_worker(self, question, tables, cfg, wb_infos=None, history_snapshot=None):
         try:
-            is_new_conv = len(self.chat_history) == 0
+            history_snapshot = history_snapshot or []
+            is_new_conv = len(history_snapshot) == 0
             if is_new_conv:
                 self.post(lambda: self._set_progress(0.05, "Step 1/4 - Checking the table relationships..."))
                 _pairs, tree = self._ensure_model(tables)
                 self.post(lambda: self._set_progress(0.10, "Step 2/4 - Computing exact numbers from your data..."))
-                facts, notes = engine.build_facts(tables, tree, question, max_chars=cfg["facts_budget"])
+                facts, notes = engine.build_facts(
+                    tables, tree, question, max_chars=cfg["facts_budget"], workbook_infos=wb_infos
+                )
                 self.last_facts = facts
                 user_content = llm.build_prompt(question, facts)
             else:
@@ -1281,7 +1600,7 @@ class App(tk.Tk):
 
             # Assemble conversation message history
             messages = [{"role": "system", "content": llm.SYSTEM}]
-            for turn in self.chat_history:
+            for turn in history_snapshot:
                 messages.append({"role": turn["role"], "content": turn["content"]})
             messages.append({"role": "user", "content": user_content})
 
@@ -1321,8 +1640,8 @@ class App(tk.Tk):
     def _show_error(self, msg):
         self._finish_ui()
         self._set_progress(0, "Failed.")
-        self.status_lbl.config(foreground="#b00020")
-        exam_formatter.append_assistant_message(self.ans_txt, f"⚠️ Error: {msg}")
+        self.status_lbl.config(foreground="#a80000")
+        exam_formatter.append_assistant_message(self.ans_txt, f"Error: {msg}")
 
     def _show_result(self, state, facts, notes, question, model):
         self._finish_ui()
@@ -1334,16 +1653,16 @@ class App(tk.Tk):
         answer = state["content"].strip()
         if self.stopped and not answer:
             self._set_progress(0, "Stopped.")
-            exam_formatter.append_assistant_message(self.ans_txt, "⏹️ Request stopped.")
+            exam_formatter.append_assistant_message(self.ans_txt, "Request stopped by user.")
             return
         if not answer:
-            self._show_error("The model returned no answer text. Raise 'Max output tokens' in Settings (reasoning models need 1500+).")
+            self._show_error("The model returned no answer text. Raise 'Max Output Tokens' in Settings (reasoning models need 1500+).")
             return
         self._set_progress(1.0, f"Done in {total:.1f}s" + (" (stopped early)" if self.stopped else ""))
         first = (state["t_first"] or state["t_start"]) - state["t_start"]
         gen = end - (state["t_first"] or state["t_start"])
         tps = f"{state['tokens'] / gen:.1f} tok/s" if gen > 0.5 else "n/a"
-        self.metrics_lbl.config(text=f"Total {total:.1f}s - first token after {first:.1f}s - {state['tokens']:,} tokens - {tps} - model {model}")
+        self.metrics_lbl.config(text=f"{total:.1f}s | first token {first:.1f}s | {state['tokens']:,} tok | {tps} | {model}")
 
         # Update chat transcript and conversation history
         self.raw_answer = answer
@@ -1353,10 +1672,10 @@ class App(tk.Tk):
 
         bad = engine.unverified_numbers(answer, facts, question)
         if bad:
-            self.check_lbl.config(foreground="#b00020", text="Check these numbers, they are not in the verified data: "
-                                  + ", ".join(f"{b:,.2f}" for b in bad) + ". Confirm them in Tableau.")
+            self.check_lbl.config(foreground="#a80000", text="Unverified numbers in answer: "
+                                  + ", ".join(f"{b:,.2f}" for b in bad) + ". Confirm in Tableau.")
         else:
-            self.check_lbl.config(foreground="#177245", text="✓ Every large number in the answer matches the exact figures computed from your data."
+            self.check_lbl.config(foreground="#107c10", text="Verified: large numbers match pandas calculations."
                                   + ("  Note: " + " ".join(notes) if notes else ""))
 
     def show_facts(self):

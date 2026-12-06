@@ -266,7 +266,7 @@ def profile_table(name: str, df: pd.DataFrame) -> Dict[str, Any]:
         distinct = int(non_null.nunique()) if non_null_count else 0
         ratio = distinct / max(non_null_count, 1)
         unusable = is_measure or kind in ("date", "boolean")
-        is_unique = bool(non_null_count >= 2 and ratio >= 0.98 and null_rate < 0.05 and not unusable)
+        is_unique = bool(non_null_count >= 1 and distinct == non_null_count and null_rate < 0.05 and not unusable)
 
         # alphanumeric codes like JP001, CA-2019-1001 (needs letters AND digits)
         has_id_values = False
@@ -299,6 +299,10 @@ def profile_table(name: str, df: pd.DataFrame) -> Dict[str, Any]:
     if not single_pks:
         single_pks = [c for c, p in cols.items()
                       if p["is_unique"] and not p["is_generic"] and not p["is_descriptive"]]
+    foreign_keys = [
+        c for c, p in cols.items()
+        if (p["is_key_name"] or p["is_id_like"]) and not p["is_unique"] and not p["is_measure"]
+    ]
 
     # composite key candidates: dimension-like columns only (no names, dates, measures)
     composite_pks: List[Tuple[str, ...]] = []
@@ -320,6 +324,7 @@ def profile_table(name: str, df: pd.DataFrame) -> Dict[str, Any]:
         "table_name": name, "norm_name": norm_str(name), "tokens": tokenize(name),
         "total_rows": total_rows, "columns": cols, "single_pks": single_pks,
         "primary_keys": single_pks,          # the UI reads this key
+        "foreign_keys": foreign_keys,
         "composite_pks": composite_pks,
     }
 
@@ -376,6 +381,76 @@ def _owns_key(table: str, col: str) -> bool:
 # --------------------------------------------------------------------------
 # Single-column relationship evaluation
 # --------------------------------------------------------------------------
+def _analyze_join_strategy(
+    t1_name: str,
+    t2_name: str,
+    cardinality: str,
+    one_side: str,
+    many_side: str,
+    ov: int,
+    n_keys_1: int,
+    n_keys_2: int,
+    prof1: Dict[str, Any],
+    prof2: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Compare Tableau Logical Relationships (noodles) vs Physical Joins (Inner, Left, Right, Full Outer)."""
+    cov1 = ov / max(n_keys_1, 1)
+    cov2 = ov / max(n_keys_2, 1)
+    unmatched_1 = max(0, n_keys_1 - ov)
+    unmatched_2 = max(0, n_keys_2 - ov)
+
+    if cardinality == "ONE-to-ONE":
+        dir_card = "1:1"
+    elif cardinality == "MANY-to-MANY":
+        dir_card = "M:M"
+    elif one_side == t1_name:
+        dir_card = "1:M"
+    else:
+        dir_card = "M:1"
+
+    has_m1 = any(c["is_measure"] for c in prof1["columns"].values())
+    has_m2 = any(c["is_measure"] for c in prof2["columns"].values())
+    both_measures = has_m1 and has_m2
+
+    if cardinality == "MANY-to-MANY" or both_measures:
+        rec = "Logical Relationship (Noodle)"
+        reason = (
+            "Use a Tableau Logical Relationship (noodle). A physical join (Inner/Left/Right/Full Outer) "
+            "would duplicate rows across different grains and inflate measures."
+        )
+    elif unmatched_1 == 0 and unmatched_2 == 0:
+        rec = "Logical Relationship (Noodle) — or Physical Inner Join"
+        reason = (
+            "100% key match on both tables. Logical Relationship (default) and Physical Inner/Left/Right/Full Outer "
+            "joins match the exact same keys."
+        )
+    else:
+        rec = "Logical Relationship (Noodle)"
+        if many_side == t1_name and unmatched_1 == 0 and unmatched_2 > 0:
+            left_note = f"Physical Left Join ({t1_name} -> {t2_name}) keeps all {t1_name} rows; Inner Join gives same matched rows; Right/Full Outer adds {unmatched_2} unmatched {t2_name} rows with NULLs."
+        elif many_side == t2_name and unmatched_2 == 0 and unmatched_1 > 0:
+            left_note = f"Physical Right Join ({t1_name} -> {t2_name}) or Left Join ({t2_name} -> {t1_name}) keeps all {t2_name} rows; Inner Join drops unmatched {t1_name} rows."
+        else:
+            left_note = (
+                f"Physical Inner Join drops {unmatched_1} unmatched {t1_name} key(s) and {unmatched_2} unmatched {t2_name} key(s); "
+                f"Left Join keeps all {t1_name}; Right Join keeps all {t2_name}; Full Outer keeps all from both."
+            )
+        reason = (
+            "Use a Tableau Logical Relationship (noodle) to preserve unmatched rows automatically per sheet. "
+            + left_note
+        )
+
+    return {
+        "Directional Cardinality": dir_card,
+        "Coverage A": round(cov1, 3),
+        "Coverage B": round(cov2, 3),
+        "Unmatched A": unmatched_1,
+        "Unmatched B": unmatched_2,
+        "Recommended Model": rec,
+        "Join Comparison": reason,
+    }
+
+
 def evaluate_relationship(
     t1_name: str, c1: str, t2_name: str, c2: str,
     prof1: Dict[str, Any], prof2: Dict[str, Any],
@@ -410,7 +485,6 @@ def evaluate_relationship(
     ov = len(v1 & v2)
     if ov == 0:
         return reject("the two columns share no values")
-    cov1, cov2 = ov / len(v1), ov / len(v2)
     containment = ov / min(len(v1), len(v2))      # is the smaller key set inside the larger?
     u1, u2 = p1["is_unique"], p2["is_unique"]
     keyed = p1["is_key_name"] and p2["is_key_name"]
@@ -466,6 +540,11 @@ def evaluate_relationship(
     else:
         reasons.append(f"Many-to-many on a shared ID with {ov} matching keys ({containment:.0%} containment).")
 
+    join_info = _analyze_join_strategy(
+        t1_name, t2_name, cardinality, one_side, many_side,
+        ov, len(v1), len(v2), prof1, prof2,
+    )
+
     # ---- ranking -----------------------------------------------------------
     owns = (cardinality == "ONE-to-MANY" and _owns_key(one_side, one_col)) or \
            (cardinality == "ONE-to-ONE" and (_owns_key(t1_name, c1) or _owns_key(t2_name, c2)))
@@ -477,6 +556,7 @@ def evaluate_relationship(
         "is_composite": False, "Fields A": [c1], "Fields B": [c2],
         "Matching sample values": ov,
         "ONE side": one_side, "MANY side": many_side, "Cardinality": cardinality,
+        **join_info,
         "Coverage": round(containment, 3), "Confidence": conf, "Confidence Level": level,
         "Key Uniqueness": f"{t1_name}.[{c1}]: {p1['uniqueness_ratio']:.1%}, {t2_name}.[{c2}]: {p2['uniqueness_ratio']:.1%}",
         "Null Rates": f"{t1_name}.[{c1}]: {p1['null_rate']:.1%}, {t2_name}.[{c2}]: {p2['null_rate']:.1%}",
@@ -512,12 +592,12 @@ def detect_composite_relationships(
 ) -> List[Dict[str, Any]]:
     options = []
     if prof2["composite_pks"]:
-        options.append((t2_name, prof2["composite_pks"], t1_name, df2, df1, prof1))
+        options.append((t2_name, prof2["composite_pks"], t1_name, df2, df1, prof1, prof2))
     if prof1["composite_pks"]:
-        options.append((t1_name, prof1["composite_pks"], t2_name, df1, df2, prof2))
+        options.append((t1_name, prof1["composite_pks"], t2_name, df1, df2, prof2, prof1))
 
     found: List[Dict[str, Any]] = []
-    for p_table, comps, c_table, p_df, c_df, c_prof in options:
+    for p_table, comps, c_table, p_df, c_df, c_prof, p_prof in options:
         for pair in comps:
             matched, used = [], set()
             for col in pair:
@@ -541,6 +621,13 @@ def detect_composite_relationships(
             if containment < 0.6:
                 continue
             c_unique = len(c_keys) == len(c_set)
+            card = "ONE-to-ONE" if c_unique else "ONE-to-MANY"
+            one_s = "Both" if c_unique else p_table
+            many_s = "Both" if c_unique else c_table
+            join_info = _analyze_join_strategy(
+                c_table, p_table, card, one_s, many_s,
+                ov, len(c_set), len(p_set), c_prof, p_prof,
+            )
             conf = min(round(0.75 + containment * 0.20, 3), 1.0)
             fields_p = " & ".join(f"[{c}]" for c in p_cols)
             fields_c = " & ".join(f"[{c}]" for c in c_cols)
@@ -549,9 +636,10 @@ def detect_composite_relationships(
                 "Table B": p_table, "Field B": ", ".join(p_cols),
                 "is_composite": True, "Fields A": c_cols, "Fields B": p_cols,
                 "Matching sample values": ov,
-                "ONE side": "Both" if c_unique else p_table,
-                "MANY side": "Both" if c_unique else c_table,
-                "Cardinality": "ONE-to-ONE" if c_unique else "ONE-to-MANY",
+                "ONE side": one_s,
+                "MANY side": many_s,
+                "Cardinality": card,
+                **join_info,
                 "Coverage": round(containment, 3), "Confidence": conf,
                 "Confidence Level": "High" if conf >= 0.85 else ("Medium" if conf >= 0.60 else "Low"),
                 "Key Uniqueness": f"{p_table}.[composite]: 100% unique",
@@ -727,17 +815,113 @@ def detect_all_relationships(tables: Dict[str, pd.DataFrame]) -> Dict[str, Any]:
 # --------------------------------------------------------------------------
 # Guide text
 # --------------------------------------------------------------------------
+def _ordered_guide_steps(tree: List[Dict[str, Any]]) -> Tuple[str, List[Dict[str, Any]]]:
+    """Order relationships from the base/fact table outward so drag steps follow canvas order."""
+    if not tree:
+        return "", []
+    many_counts: Dict[str, int] = {}
+    degree: Dict[str, int] = {}
+    for p in tree:
+        a, b = p["Table A"], p["Table B"]
+        degree[a] = degree.get(a, 0) + 1
+        degree[b] = degree.get(b, 0) + 1
+        m = p.get("MANY side")
+        if m in (a, b):
+            many_counts[m] = many_counts.get(m, 0) + 1
+    root = max(degree.keys(), key=lambda t: (many_counts.get(t, 0), degree[t]))
+
+    placed = {root}
+    ordered: List[Dict[str, Any]] = []
+    remaining = list(tree)
+    while remaining:
+        progressed = False
+        next_rem = []
+        for p in remaining:
+            a, b = p["Table A"], p["Table B"]
+            if a in placed and b not in placed:
+                ordered.append({"parent": a, "child": b, "edge": p, "flipped": False})
+                placed.add(b)
+                progressed = True
+            elif b in placed and a not in placed:
+                ordered.append({"parent": b, "child": a, "edge": p, "flipped": True})
+                placed.add(a)
+                progressed = True
+            else:
+                next_rem.append(p)
+        if not progressed:
+            # Disconnected sub-component: start from first remaining edge
+            p = next_rem.pop(0)
+            a, b = p["Table A"], p["Table B"]
+            ordered.append({"parent": a, "child": b, "edge": p, "flipped": False})
+            placed.add(a)
+            placed.add(b)
+        remaining = next_rem
+    return root, ordered
+
+
 def generate_tableau_guide(tree: List[Dict[str, Any]], disconnected: Dict[str, str],
-                           junction_tables: Optional[Dict[str, List[str]]] = None) -> str:
+                           junction_tables: Optional[Dict[str, List[str]]] = None,
+                           detailed: bool = False) -> str:
+    if not tree and not disconnected:
+        return "Only one table loaded. No relationship needed."
+
+    root, ordered = _ordered_guide_steps(tree)
+
+    if not detailed:
+        lines: List[str] = []
+        if root:
+            lines.append(f"Base table: {root}  (connect & drag this onto the canvas first)")
+            lines.append("")
+        for i, step in enumerate(ordered, 1):
+            p = step["edge"]
+            parent, child, flipped = step["parent"], step["child"], step["flipped"]
+            if p.get("is_composite"):
+                fa = p.get("Fields B", []) if flipped else p.get("Fields A", [])
+                fb = p.get("Fields A", []) if flipped else p.get("Fields B", [])
+                match_str = " & ".join(f"{parent}.[{ca}] = {child}.[{cb}]" for ca, cb in zip(fa, fb))
+            else:
+                ca = p.get("Field B", "") if flipped else p.get("Field A", "")
+                cb = p.get("Field A", "") if flipped else p.get("Field B", "")
+                match_str = f"{parent}.[{ca}] = {child}.[{cb}]"
+
+            dcard = p.get("Directional Cardinality") or (
+                "1:1" if p["Cardinality"] == "ONE-to-ONE" else ("M:M" if p["Cardinality"] == "MANY-to-MANY" else "1:M")
+            )
+            if flipped:
+                dcard = "M:1" if dcard == "1:M" else ("1:M" if dcard == "M:1" else dcard)
+
+            notes = []
+            if p.get("Status") != "Confirmed" and p.get("Confidence", 1.0) < 0.70:
+                notes.append("Verify manually")
+            if p.get("Needs INT/STR cast"):
+                notes.append("Cast INT/STR if types differ")
+            note_txt = f"  |  {'; '.join(notes)}" if notes else ""
+
+            lines.append(f"{i}. Drag {child} next to {parent}")
+            lines.append(f"   {match_str}  |  {dcard}  |  Logical (Noodle){note_txt}")
+
+        if junction_tables:
+            lines.append("")
+            for jt, parents in junction_tables.items():
+                lines.append(f"Bridge table: {jt} connects {', '.join(parents)}")
+
+        if disconnected:
+            lines.append("")
+            for tbl, exp in disconnected.items():
+                if exp.startswith("Union candidate:"):
+                    # Keep concise union instruction
+                    target = exp.split("'")[1] if "'" in exp else "main table"
+                    lines.append(f"Union: Drag {tbl} below {target} to append rows")
+                else:
+                    lines.append(f"Disconnected: {tbl} (no matching key found)")
+        return "\n".join(lines).strip()
+
+    # Detailed mode
     lines = [
-        "TABLEAU DATA MODEL - RELATIONSHIP GUIDE",
+        "TABLEAU DATA MODEL - DETAILED RELATIONSHIP GUIDE",
         "Open Tableau > Data Source. Connect your first table, then drag each related table next to it.",
         "-" * 70,
     ]
-    if not tree and not disconnected:
-        lines.append("Only one table loaded. No relationship needed.")
-        return "\n".join(lines)
-
     for i, p in enumerate(tree, 1):
         if p.get("is_composite"):
             clause = " AND ".join(f"{p['Table A']}.[{ca}] = {p['Table B']}.[{cb}]"
@@ -759,6 +943,10 @@ def generate_tableau_guide(tree: List[Dict[str, Any]], disconnected: Dict[str, s
                 f"   Relationship: {card} | {flag}\n"
                 f"   Key Uniqueness: {p.get('Key Uniqueness', '')} | Key containment: {p.get('Coverage', 1.0):.0%}\n"
                 f"   Why: {p['Reason']}")
+        if p.get("Recommended Model"):
+            line += f"\n   Tableau Model: {p['Recommended Model']}"
+        if p.get("Join Comparison"):
+            line += f"\n   Logical vs Physical Join: {p['Join Comparison']}"
         if p.get("Needs INT/STR cast"):
             line += "\n   Note: Data types differ. Use relationship calculation (e.g. INT([Field]))."
         lines.append(line)
@@ -778,5 +966,4 @@ def generate_tableau_guide(tree: List[Dict[str, Any]], disconnected: Dict[str, s
             lines.append(f"- {tbl}: {exp}")
         lines.append("")
 
-    lines.append("Tableau Tip: Use Relationships (noodles) for related tables. Never relate on generic columns.")
     return "\n".join(lines)
