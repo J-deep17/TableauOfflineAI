@@ -725,6 +725,9 @@ class TestRegressions(unittest.TestCase):
                 self.assertIn("Data/Orders.csv", names)
                 self.assertIn("Data/Customers.csv", names)
                 root = ET.fromstring(zf.read("generated_exam.twb"))
+                manifest_tags = [ch.tag for ch in root.find("./document-format-change-manifest")]
+                self.assertIn("_.fcp.ObjectModelEncapsulateLegacy.true...ObjectModelEncapsulateLegacy", manifest_tags)
+                self.assertNotIn("_.fcp.ObjectModelEncapsulateLegacy.true...object-graph", manifest_tags)
                 self.assertGreaterEqual(len(root.findall("./worksheets/worksheet")), 2)
                 self.assertEqual(len(root.findall("./dashboards/dashboard")), 1)
                 self.assertTrue(root.findall(".//datasource-dependencies"))

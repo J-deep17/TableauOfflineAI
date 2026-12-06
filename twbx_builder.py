@@ -477,12 +477,21 @@ def build_twb_xml(spec: Dict[str, Any]) -> str:
     }
 
     root = ET.Element("workbook", {
+        "original-version": "18.1",
+        "source-build": "2024.1.2 (20241.24.0425.1340)",
         "source-platform": "mac" if sys.platform == "darwin" else "win",
         "version": "18.1",
         "xmlns:user": "http://www.tableausoftware.com/xml/user",
     })
     manifest = ET.SubElement(root, "document-format-change-manifest")
-    ET.SubElement(manifest, "_.fcp.ObjectModelEncapsulateLegacy.true...object-graph")
+    for flag_tag in (
+        "_.fcp.AnimationOnByDefault.true...AnimationOnByDefault",
+        "_.fcp.MarkAnimation.true...MarkAnimation",
+        "_.fcp.ObjectModelEncapsulateLegacy.true...ObjectModelEncapsulateLegacy",
+        "_.fcp.ObjectModelTableType.true...ObjectModelTableType",
+        "_.fcp.SchemaViewerObjectModel.true...SchemaViewerObjectModel",
+    ):
+        ET.SubElement(manifest, flag_tag)
 
     prefs = ET.SubElement(root, "preferences")
     ET.SubElement(prefs, "preference", {"name": "ui.encoding.shelf.height", "value": "24"})
@@ -548,7 +557,7 @@ def build_twb_xml(spec: Dict[str, Any]) -> str:
     first_tbl = next(iter(work_tables))
     first_fname = csv_files[first_tbl]
     first_stem = os.path.splitext(first_fname)[0]
-    rel_top = ET.SubElement(conn_el, "relation", {
+    rel_top = ET.SubElement(conn_el, "_.fcp.ObjectModelEncapsulateLegacy.false...relation", {
         "connection": conn_ids[first_tbl],
         "name": first_tbl,
         "table": f"[{first_stem}#csv]",
