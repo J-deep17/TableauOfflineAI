@@ -20,7 +20,10 @@ All aggregations, LOD checks, table calculations, and relationship metrics are c
 
 ### 3. Tableau Workbook (`.twb` / `.twbx`) & Smart Spreadsheet Support
 - Parses `.twb` XML and `.twbx` archives for data source schemas, physical joins, logical relationships (`<object-graph>`), parameters, calculated fields, and embedded data files, plus multi-sheet Excel/CSV cleaning and **Workbook Details...** inspection.
-- Strict PK/FK detection (`1:1`, `1:M`, `M:1`, `M:M`), union/bridge detection, and Formula Reference validation against active dataset columns.
+- **Strict Relationship Accuracy, Bridge Table Warnings & CSV Export**:
+  - Measures real row-level match coverage, labels partial 1:1 relationships as `1:0..1` (subset extensions), avoids double-counting snapshot subsets as Unions, prioritizes real fact-to-parent links (e.g. Maven `order_items` -> `orders`), and flags multi-valued ID cells (e.g. `"6969, 8134"`) with UI warnings and a 1-click **Export Bridge Table...** CSV button in the **Data Model** tab.
+  - Smart loader preserves mixed-text date columns and real records starting with `"Total..."` while still removing verified summary rows.
+- Strict PK/FK detection (`1:1`, `1:0..1`, `1:M`, `M:1`, `M:M`), union/bridge detection, and Formula Reference validation against active dataset columns.
 
 ---
 

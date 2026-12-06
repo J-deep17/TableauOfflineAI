@@ -180,6 +180,36 @@ def find_header_row(raw_df: pd.DataFrame) -> Tuple[int, List[str]]:
     return best_r, [notes_per_row.get(r, "") for r in range(best_r)]
 
 
+NULL_TOKENS = {"-", "--", "n/a", "na", "null", "none", "nan", "#n/a", "?"}
+
+
+def _looks_like_summary_row(data_df: pd.DataFrame, label_pos: int) -> bool:
+    """True only if the last row really is a total/average row.
+
+    A real record can start with 'Total' or 'Overall' ('Total Eclipse', 'Overall Winner'). A genuine
+    summary row has only the label plus numbers, and those numbers equal the column sum / mean / count.
+    """
+    last = data_df.iloc[-1]
+    above = data_df.iloc[:-1]
+    others = [(i, v) for i, v in enumerate(last) if i != label_pos and not _is_empty_cell(v)]
+    if not others:
+        return True                         # just the label ('Grand Total') and nothing else
+    matched = 0
+    for i, v in others:
+        if not _is_number_like(v):
+            return False                    # text in another cell => a real record
+        col_vals = pd.to_numeric(above.iloc[:, i].map(_to_clean_number), errors="coerce").dropna()
+        if col_vals.empty:
+            continue
+        x = _to_clean_number(v)
+        if x is None:
+            continue
+        targets = (float(col_vals.sum()), float(col_vals.mean()), float(len(col_vals)))
+        if any(abs(x - t) <= 1e-6 + 1e-4 * abs(t) for t in targets):
+            matched += 1
+    return matched >= max(1, (len(others) + 1) // 2)
+
+
 def clean_dataframe(
     raw_df: pd.DataFrame,
     table_label: str = "Table",
@@ -277,17 +307,22 @@ def clean_dataframe(
     while len(data_df) > 0:
         last_row = data_df.iloc[-1]
         first_non_empty = None
-        for v in last_row:
+        label_pos = 0
+        for pos, v in enumerate(last_row):
             if not _is_empty_cell(v):
                 first_non_empty = str(v).strip()
+                label_pos = pos
                 break
         if first_non_empty:
             low_fne = first_non_empty.lower()
             if any(low_fne == w or low_fne.startswith(w + " ") or low_fne.startswith(w + ":") for w in SUMMARY_ROW_WORDS):
-                data_df = data_df.iloc[:-1]
-                removed_summary_rows += 1
-                log.append(f"Removed summary/total row from bottom: '{first_non_empty}'.")
-                continue
+                if _looks_like_summary_row(data_df, label_pos):
+                    data_df = data_df.iloc[:-1]
+                    removed_summary_rows += 1
+                    log.append(f"Removed summary/total row from bottom: '{first_non_empty}'.")
+                    continue
+                log.append(f"Kept last row '{first_non_empty[:40]}': it starts like a total row but holds real "
+                           f"data (its values are not column totals).")
         break
 
     # Step 6: Clean values in string columns and detect formatted numeric columns
@@ -312,9 +347,21 @@ def clean_dataframe(
             if sample:
                 num_matches = sum(1 for v in sample if _is_number_like(v))
                 if num_matches / len(sample) >= 0.80:
-                    cleaned_num = s.apply(_to_clean_number)
-                    data_df[col] = pd.to_numeric(cleaned_num, errors="coerce")
-                    converted_numeric.append(col)
+                    # The first 100 rows can mislead (years first, then '1976-77', 'c. 1964' ...).
+                    # Check EVERY value; blank tokens (N/A, -) may become nulls, real text may not.
+                    real_vals = [v for v in non_null
+                                 if not _is_empty_cell(v) and str(v).strip().lower() not in NULL_TOKENS]
+                    n_ok = sum(1 for v in real_vals if _is_number_like(v))
+                    if real_vals and n_ok / len(real_vals) >= 0.99:
+                        cleaned_num = s.apply(_to_clean_number)
+                        data_df[col] = pd.to_numeric(cleaned_num, errors="coerce")
+                        converted_numeric.append(col)
+                        lost = len(real_vals) - n_ok
+                        if lost:
+                            log.append(f"Converted '{col}' to numbers; {lost} non-numeric value(s) became blank.")
+                    else:
+                        log.append(f"Kept '{col}' as text: only {n_ok / max(len(real_vals), 1):.0%} of its values are "
+                                   f"numbers (the rest, e.g. ranges like '1976-77', would be erased by a conversion).")
 
     # Step 7: Auto-derive business metrics if missing
     # E.g. When a table has quantity and unit price, but lacks a Total Sales/Revenue column

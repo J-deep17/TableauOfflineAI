@@ -618,6 +618,56 @@ class TestRegressions(unittest.TestCase):
         finally:
             app.destroy()
 
+    def test_ui_bridge_table_warning_and_csv_export(self):
+        import tempfile
+        import os
+        import TableauOfflineAI as app_mod
+
+        app = app_mod.App()
+        app.withdraw()
+        try:
+            artists = pd.DataFrame({
+                "ConstituentID": [1, 2, 3, 4],
+                "DisplayName": ["A1", "A2", "A3", "A4"],
+            })
+            artworks = pd.DataFrame({
+                "ObjectID": [100, 101, 102, 103],
+                "Title": ["W1", "W2", "W3", "W4"],
+                "ConstituentID": ["1", "2, 3", "3, 4", "1, 4"],
+            })
+            app.all_tables["Artists"] = artists
+            app.all_tables["Artworks"] = artworks
+            app.cleaning_reports["Artists"] = ["OK"]
+            app.cleaning_reports["Artworks"] = ["OK"]
+            app.table_meta["Artists"] = {"source_path": "artists.csv", "raw_shape": artists.shape, "clean_shape": artists.shape}
+            app.table_meta["Artworks"] = {"source_path": "artworks.csv", "raw_shape": artworks.shape, "clean_shape": artworks.shape}
+            app.tbl_list.insert("end", "Artists", "Artworks")
+            app.tbl_list.selection_set(0, "end")
+            app._on_table_select()
+            app.update_idletasks()
+
+            self.assertEqual(str(app.export_bridge_btn.cget("state")), "normal")
+            warn_text = app.model_warn_lbl.cget("text")
+            self.assertIn("bridge table", warn_text)
+            self.assertEqual(app.model_warn_bar.winfo_manager(), "pack")
+
+            cands = app._bridge_candidates()
+            self.assertEqual(len(cands), 1)
+            self.assertEqual(cands[0]["table"], "Artworks")
+            self.assertEqual(cands[0]["object_col"], "ObjectID")
+            self.assertEqual(cands[0]["multi_col"], "ConstituentID")
+
+            with tempfile.TemporaryDirectory() as d:
+                out_csv = os.path.join(d, "bridge.csv")
+                saved = app.export_bridge_table(out_path=out_csv)
+                self.assertEqual(saved, out_csv)
+                bridge_df = pd.read_csv(out_csv)
+                self.assertEqual(list(bridge_df.columns), ["ObjectID", "ConstituentID"])
+                self.assertEqual(len(bridge_df), 7)
+                self.assertTrue(any("Exported bridge table" in line for line in app.cleaning_reports["Artworks"]))
+        finally:
+            app.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

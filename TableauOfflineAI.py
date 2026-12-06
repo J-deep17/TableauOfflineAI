@@ -26,6 +26,7 @@ import engine
 import exam_formatter
 import llm
 import loader
+import relationship_engine
 
 APP_NAME = "Tableau Offline AI"
 CFG_PATH = os.path.join(os.path.expanduser("~"), ".tableau_offline_ai.json")
@@ -659,6 +660,9 @@ class App(tk.Tk):
                 lbl.configure(foreground=p["fg_muted"])
         if hasattr(self, "cf_name_lbl"):
             self.cf_name_lbl.configure(foreground=p["fg"])
+        if hasattr(self, "model_warn_bar") and hasattr(self, "model_warn_lbl"):
+            self.model_warn_bar.configure(background=p["pill_warn_bg"], highlightbackground=p["pill_warn_outline"])
+            self.model_warn_lbl.configure(background=p["pill_warn_bg"], foreground=p["pill_warn_fg"])
         if hasattr(self, "current_model") and self.current_model and self.current_model[0]:
             self._render_current_model()
 
@@ -852,6 +856,16 @@ class App(tk.Tk):
 
         gf = ttk.LabelFrame(pw, text="Tableau Data Source Steps", padding=6)
         pw.add(gf, weight=2)
+        self.model_warn_bar = tk.Frame(
+            gf, background=self.palette["pill_warn_bg"],
+            highlightbackground=self.palette["pill_warn_outline"], highlightthickness=1
+        )
+        self.model_warn_lbl = tk.Label(
+            self.model_warn_bar, text="", justify="left", anchor="w", wraplength=860,
+            background=self.palette["pill_warn_bg"], foreground=self.palette["pill_warn_fg"],
+            font=(UI_FONT, 9), padx=8, pady=5
+        )
+        self.model_warn_lbl.pack(fill="x", expand=True)
         self.guide_txt = tk.Text(gf, height=8, wrap="word", font=("Consolas", 9),
                                  relief="solid", borderwidth=1, highlightthickness=0)
         self.guide_txt.pack(fill="both", expand=True)
@@ -859,6 +873,10 @@ class App(tk.Tk):
         bf.pack(fill="x", pady=(6, 0))
         ttk.Button(bf, text="Copy Guide", command=lambda: self._copy(self.guide_txt.get("1.0", "end").strip())).pack(side="left")
         ttk.Button(bf, text="Save Guide...", command=lambda: self._save_text(self.guide_txt.get("1.0", "end"), "tableau_guide.txt")).pack(side="left", padx=6)
+        self.export_bridge_btn = ttk.Button(
+            bf, text="Export Bridge Table...", command=self.export_bridge_table, state="disabled"
+        )
+        self.export_bridge_btn.pack(side="left", padx=2)
         self.detailed_guide_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             bf, text="Show detailed reasons",
@@ -1792,6 +1810,7 @@ class App(tk.Tk):
             self.canvas.delete("all")
             self.guide_txt.delete("1.0", "end")
             self.model_lbl.config(text="")
+            self._update_model_warnings([])
         self._refresh_schema_summary()
         self._refresh_cheats()
 
@@ -2026,12 +2045,149 @@ class App(tk.Tk):
         self.guide_txt.delete("1.0", "end")
         self.guide_txt.insert("1.0", guide)
 
+    def _bridge_candidates(self, tables=None, tree=None, analysis=None):
+        """Return multi-ID relationship edges paired with the owning table's unique object key."""
+        if tables is None or tree is None:
+            if not self.current_model or not self.current_model[0]:
+                return []
+            tables, tree = self.current_model
+        if analysis is None:
+            analysis = self.model_cache.get("analysis", {})
+        profiles = analysis.get("profiles", {})
+        cands = []
+        seen = set()
+        for e in tree:
+            if not e.get("Needs bridge table"):
+                continue
+            for tbl, col, other in (
+                (e["Table A"], e["Field A"], e["Table B"]),
+                (e["Table B"], e["Field B"], e["Table A"]),
+            ):
+                df = tables.get(tbl)
+                if df is None or col not in df.columns:
+                    continue
+                tprof = profiles.get(tbl, {})
+                cprof = tprof.get("columns", {}).get(col, {})
+                is_multi = bool(cprof.get("is_multi_valued"))
+                if not is_multi and not pd.api.types.is_numeric_dtype(df[col]):
+                    is_multi, _, _ = relationship_engine._detect_multi_valued(df[col].dropna())
+                if not is_multi:
+                    continue
+                pks = [k for k in (tprof.get("single_pks") or tprof.get("primary_keys") or []) if k != col and k in df.columns]
+                if not pks:
+                    pks = [
+                        c for c in df.columns
+                        if c != col and df[c].dropna().nunique() == len(df[c].dropna()) and len(df[c].dropna()) > 0
+                    ]
+                if not pks:
+                    continue
+                key = (tbl, pks[0], col)
+                if key in seen:
+                    continue
+                seen.add(key)
+                cands.append({
+                    "table": tbl,
+                    "object_col": pks[0],
+                    "multi_col": col,
+                    "other_table": other,
+                    "warnings": list(e.get("Warnings", [])),
+                })
+        return cands
+
+    def _update_model_warnings(self, tree):
+        warnings_list = []
+        for e in (tree or []):
+            for w in e.get("Warnings", []):
+                if w not in warnings_list:
+                    warnings_list.append(w)
+        cands = self._bridge_candidates(tree=tree) if tree else []
+        if hasattr(self, "export_bridge_btn"):
+            self.export_bridge_btn.config(state="normal" if cands else "disabled")
+        if hasattr(self, "model_warn_bar") and hasattr(self, "model_warn_lbl"):
+            if warnings_list:
+                self.model_warn_lbl.config(text="\n".join(f"! {w}" for w in warnings_list))
+                if self.model_warn_bar.winfo_manager() != "pack":
+                    self.model_warn_bar.pack(fill="x", pady=(0, 6), before=self.guide_txt)
+            else:
+                self.model_warn_lbl.config(text="")
+                if self.model_warn_bar.winfo_manager():
+                    self.model_warn_bar.pack_forget()
+
+    def export_bridge_table(self, out_path=None, candidate_index=0):
+        """Build and save a 2-column bridge table CSV for multi-valued ID columns."""
+        cands = self._bridge_candidates()
+        if not cands:
+            messagebox.showinfo(
+                APP_NAME,
+                "No multi-valued ID columns needing a bridge table were detected in the active model."
+            )
+            return None
+
+        cand = cands[min(candidate_index, len(cands) - 1)]
+        if len(cands) > 1 and out_path is None:
+            chosen = self._pick_bridge_candidate(cands)
+            if chosen is None:
+                return None
+            cand = chosen
+
+        tables = self.current_model[0]
+        df = tables[cand["table"]]
+        bridge_df = relationship_engine.build_bridge_table(df, cand["object_col"], cand["multi_col"])
+
+        save_path = out_path
+        if save_path is None:
+            default_name = f"{cand['table']}_{cand['multi_col']}_bridge.csv".replace(" ", "_")
+            save_path = filedialog.asksaveasfilename(
+                title="Save bridge table as CSV",
+                initialfile=default_name,
+                defaultextension=".csv",
+                filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+            )
+        if not save_path:
+            return None
+
+        bridge_df.to_csv(save_path, index=False, encoding="utf-8")
+        log_msg = (
+            f"Exported bridge table '{os.path.basename(save_path)}' "
+            f"({len(bridge_df):,} rows from [{cand['object_col']}] and [{cand['multi_col']}])."
+        )
+        self.cleaning_reports.setdefault(cand["table"], []).append(log_msg)
+        if hasattr(self, "model_lbl"):
+            self.model_lbl.config(text=log_msg, foreground=self.palette["ok_fg"])
+        return save_path
+
+    def _pick_bridge_candidate(self, cands):
+        win = tk.Toplevel(self)
+        win.title("Select Bridge Table to Export")
+        win.geometry("540x240")
+        self._style_popup(win)
+        ttk.Label(win, text="Multiple multi-valued relationships detected. Choose one to export:", padding=10).pack(anchor="w")
+        lb = tk.Listbox(win, height=6, font=(UI_FONT, 9))
+        lb.pack(fill="both", expand=True, padx=10)
+        for c in cands:
+            lb.insert("end", f"{c['table']} ([{c['object_col']}] <-> [{c['multi_col']}])  ->  {c['other_table']}")
+        lb.selection_set(0)
+        selected = [None]
+        def on_ok():
+            sel = lb.curselection()
+            if sel:
+                selected[0] = cands[sel[0]]
+            win.destroy()
+        bf = ttk.Frame(win, padding=10)
+        bf.pack(fill="x")
+        ttk.Button(bf, text="Cancel", command=win.destroy).pack(side="right")
+        ttk.Button(bf, text="Export...", command=on_ok).pack(side="right", padx=6)
+        win.grab_set()
+        win.wait_window()
+        return selected[0]
+
     def _show_model(self, tables, pairs, tree):
         self.current_model = (tables, tree)
         analysis = self.model_cache.get("analysis", {})
         disconnected = analysis.get("disconnected", {})
         junction_tables = analysis.get("junction_tables", {})
         self._refresh_guide_only()
+        self._update_model_warnings(tree)
 
         conf_count = sum(1 for p in tree if p.get("Status") == "Confirmed" or p.get("Confidence", 1.0) >= 0.70)
         unc_count = sum(1 for p in tree if p.get("Status") != "Confirmed" and p.get("Confidence", 1.0) < 0.70)
@@ -2048,6 +2204,9 @@ class App(tk.Tk):
 
         if union_cand:
             note_parts.append(f"{len(union_cand)} table(s) to UNION (see guide)")
+        bridge_n = sum(1 for p in tree if p.get("Needs bridge table"))
+        if bridge_n:
+            note_parts.append(f"{bridge_n} bridge warning(s)")
         note = " | ".join(note_parts) if note_parts else f"{len(tree)} relationship(s) found."
         self.model_lbl.config(text=note)
         self.fit_to_screen()
@@ -2118,7 +2277,8 @@ class App(tk.Tk):
             line_w = max(1.5, 2.5 * scale)
 
             is_confirmed = p.get("Status") == "Confirmed" or p.get("Confidence", 1.0) >= 0.70
-            line_color = p_theme["line_ok"] if is_confirmed else p_theme["line_warn"]
+            has_warn = bool(p.get("Needs bridge table") or p.get("Warnings"))
+            line_color = p_theme["line_ok"] if (is_confirmed and not has_warn) else p_theme["line_warn"]
             dash_pattern = None if is_confirmed else (5, 3)
 
             if dash_pattern:
@@ -2135,7 +2295,7 @@ class App(tk.Tk):
                 col_a = str(p.get("Field A", ""))
                 col_b = str(p.get("Field B", ""))
 
-            card_short = p.get("Directional Cardinality") or (
+            card_short = p.get("Optional Cardinality") or p.get("Directional Cardinality") or (
                 "1:1" if p.get("Cardinality") == "ONE-to-ONE" else ("1:M" if p.get("Cardinality") == "ONE-to-MANY" else "M:M")
             )
             if left != a:
@@ -2151,7 +2311,7 @@ class App(tk.Tk):
             pill_hw = max(38 * scale, min(140 * scale, (len(lbl_txt) * 3.8 + 10) * scale))
             pill_hh = max(9 * scale, 13 * scale)
 
-            if is_confirmed:
+            if is_confirmed and not has_warn:
                 pill_bg = p_theme["pill_bg"]
                 pill_outline = p_theme["pill_outline"]
                 pill_txt_color = p_theme["pill_fg"]

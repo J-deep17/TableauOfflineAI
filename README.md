@@ -14,8 +14,8 @@ All aggregations, LOD checks, table calculations, and relationship metrics are c
 
 - **Light & Dark Mode (`View -> Dark Mode` / `Settings -> Appearance Theme`)**:
   - Supports **Light**, **Dark**, and **Match System** modes across all tabs, dialogs, ERD diagrams, and chat transcripts.
-- **Data Model & Concise Tableau Drag Guide**:
-  - Automatically detects primary/foreign keys, directional cardinality (`1:1`, `1:M`, `M:1`, `M:M`), union candidates, and bridge tables.
+- **Data Model, Bridge Tables & Concise Tableau Drag Guide**:
+  - Automatically detects primary/foreign keys, directional/optional cardinality (`1:1`, `1:0..1`, `1:M`, `M:1`, `M:M`), union candidates (without double-counting snapshot subsets), multi-ID columns (with row-level coverage & in-app **Export Bridge Table...** CSV export), and bridge tables.
   - Compares Tableau Logical Relationships (noodles) vs. Physical Joins (`Inner`, `Left`, `Right`, `Full Outer`).
   - Generates a clean, canvas-ordered **Tableau Data Source Steps** guide (with an optional **Show detailed reasons** toggle).
 - **Tableau Workbook (`.twb` / `.twbx`) & Spreadsheet Support**:
@@ -96,7 +96,7 @@ The **Settings** tab inside the app automatically detects your RAM / GPU VRAM an
 ## Running Offline Tests
 
 ```bash
-python -m unittest test_regressions.py -v
+python -m unittest test_schema_fixes test_regressions -v
 ```
 
 ## Troubleshooting & Logs

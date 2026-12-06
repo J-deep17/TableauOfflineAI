@@ -240,6 +240,71 @@ def _has_fraction(non_null: pd.Series) -> bool:
 
 
 # --------------------------------------------------------------------------
+# Multi-valued key cells such as "6969, 8134" (several IDs packed in one cell)
+# --------------------------------------------------------------------------
+_MULTI_RE = r"^\s*[A-Za-z0-9_\-\.]+(?:\s*[,;|]\s*[A-Za-z0-9_\-\.]+)+\s*$"
+_MULTI_SPLIT = r"\s*[,;|]\s*"
+
+
+def _detect_multi_valued(non_null: pd.Series) -> Tuple[bool, int, str]:
+    """(is_multi_valued, rows_with_several_ids, example). Only meaningful for text key columns."""
+    try:
+        txt = non_null.astype(str)
+        cand = txt[txt.str.contains(r"[,;|]", regex=True)]      # cheap pre-filter: skip the regex on clean IDs
+        hit = cand[cand.str.match(_MULTI_RE)] if len(cand) else cand
+        rows = int(len(hit))
+        example = str(hit.iloc[0]).strip() if rows else ""
+    except Exception:
+        return False, 0, ""
+    return (rows >= 2 and rows / max(len(non_null), 1) >= 0.005), rows, example
+
+
+def explode_ids(series: pd.Series) -> pd.Series:
+    """One row per ID; the original row index is kept so results can be grouped back."""
+    tokens = series.dropna().astype(str).str.split(_MULTI_SPLIT).explode().str.strip()
+    return tokens[tokens != ""]
+
+
+def build_bridge_table(df: pd.DataFrame, object_col: str, multi_col: str) -> pd.DataFrame:
+    """Bridge table (one row per object per ID) for a multi-valued key column.
+    e.g. build_bridge_table(artworks, "ObjectID", "ConstituentID") -> ObjectID, ConstituentID."""
+    ids = explode_ids(df[multi_col])
+    out = pd.DataFrame({object_col: df.loc[ids.index, object_col].to_numpy(), multi_col: ids.to_numpy()})
+    num = pd.to_numeric(out[multi_col], errors="coerce")
+    if num.notna().all():
+        out[multi_col] = num.astype("int64")
+    return out.drop_duplicates().reset_index(drop=True)
+
+
+_ROW_CACHE: Dict[Tuple[int, str, bool], Tuple[pd.Series, Optional[pd.Series]]] = {}
+
+
+def _row_match_rate(df: pd.DataFrame, col: str, other_values: Set[str], multi: bool) -> Tuple[float, int]:
+    """(share of non-null rows whose key (every ID, if multi-valued) exists on the other side, rows not matched).
+    The normalised column is cached for the run, so a big table is normalised once, not once per candidate."""
+    key = (id(df), str(col), multi)
+    if key not in _ROW_CACHE:
+        s = df[col].dropna()
+        if multi:
+            tokens = explode_ids(s)
+            _ROW_CACHE[key] = (norm_series(tokens), s.index.to_series())
+        else:
+            _ROW_CACHE[key] = (norm_series(s), None)
+    normed, idx = _ROW_CACHE[key]
+    if len(normed) == 0:
+        return 1.0, 0
+    hit = normed.isin(other_values)
+    if multi:
+        n_rows = len(idx)
+        row_ok = hit.groupby(level=0).all().reindex(idx.index).fillna(False)
+        bad = int((~row_ok).sum())
+    else:
+        n_rows = len(normed)
+        bad = int((~hit).sum())
+    return round(1 - bad / max(n_rows, 1), 4), bad
+
+
+# --------------------------------------------------------------------------
 # Table & Column Profiling
 # --------------------------------------------------------------------------
 def profile_table(name: str, df: pd.DataFrame) -> Dict[str, Any]:
@@ -255,18 +320,23 @@ def profile_table(name: str, df: pd.DataFrame) -> Dict[str, Any]:
         c_norm = norm_str(c)
         toks = tokenize(c)
 
-        kind = _dtype_kind(s, non_null, str(c))
         key_name = is_key_name(c)
+        is_multi, multi_rows, multi_example = (False, 0, "")
+        if key_name and non_null_count and not pd.api.types.is_numeric_dtype(s):
+            is_multi, multi_rows, multi_example = _detect_multi_valued(non_null)
+        vals = explode_ids(non_null) if is_multi else non_null      # what the key really contains
+        kind = _dtype_kind(s, vals, str(c))
 
         is_measure = False
         if kind == "numeric" and not key_name:
             by_name = bool(toks & MEASURE_SING) or any(w in c_norm for w in _LONG_MEASURE)
             is_measure = by_name or _has_fraction(non_null)
 
-        distinct = int(non_null.nunique()) if non_null_count else 0
-        ratio = distinct / max(non_null_count, 1)
+        distinct = int(vals.nunique()) if non_null_count else 0
+        ratio = distinct / max(len(vals), 1)
         unusable = is_measure or kind in ("date", "boolean")
-        is_unique = bool(non_null_count >= 1 and distinct == non_null_count and null_rate < 0.05 and not unusable)
+        is_unique = bool(non_null_count >= 1 and distinct == non_null_count and null_rate < 0.05
+                         and not unusable and not is_multi)
 
         # alphanumeric codes like JP001, CA-2019-1001 (needs letters AND digits)
         has_id_values = False
@@ -284,7 +354,7 @@ def profile_table(name: str, df: pd.DataFrame) -> Dict[str, Any]:
 
         values_set: Set[str] = set()
         if non_null_count and not unusable:
-            values_set = set(norm_series(non_null).dropna().unique())
+            values_set = set(norm_series(vals).dropna().unique())
 
         cols[c] = {
             "name": c, "norm_name": c_norm, "tokens": toks, "dtype_kind": kind,
@@ -293,6 +363,8 @@ def profile_table(name: str, df: pd.DataFrame) -> Dict[str, Any]:
             "uniqueness_ratio": round(ratio, 4), "is_unique": is_unique,
             "is_measure": is_measure, "is_id_like": is_id_like, "is_generic": is_generic,
             "is_descriptive": is_descriptive, "is_key_name": key_name, "values_set": values_set,
+            "is_multi_valued": is_multi, "multi_rows": multi_rows, "multi_example": multi_example,
+            "multi_rate": round(multi_rows / max(non_null_count, 1), 4),
         }
 
     single_pks = [c for c, p in cols.items() if p["is_unique"] and p["is_id_like"]]
@@ -440,8 +512,20 @@ def _analyze_join_strategy(
             + left_note
         )
 
+    optional_card = dir_card
+    subset_note = ""
+    if dir_card == "1:1" and (unmatched_1 > 0 or unmatched_2 > 0):
+        optional_card = "1:0..1"
+        if ov == min(n_keys_1, n_keys_2) and n_keys_1 != n_keys_2:
+            small, large = (t1_name, t2_name) if n_keys_1 < n_keys_2 else (t2_name, t1_name)
+            subset_note = (f"'{small}' holds {min(n_keys_1, n_keys_2):,} keys and every one exists in "
+                           f"'{large}' ({max(n_keys_1, n_keys_2):,} keys): it is an optional extension / subset of "
+                           f"'{large}', not a full 1:1 partner.")
+
     return {
         "Directional Cardinality": dir_card,
+        "Optional Cardinality": optional_card,
+        "Subset Note": subset_note,
         "Coverage A": round(cov1, 3),
         "Coverage B": round(cov2, 3),
         "Unmatched A": unmatched_1,
@@ -545,6 +629,42 @@ def evaluate_relationship(
         ov, len(v1), len(v2), prof1, prof2,
     )
 
+    # ---- real row-level coverage (distinct-key overlap alone hides lost rows) -------------
+    warnings_list: List[str] = []
+    m1 = m2 = None
+    bad1 = bad2 = 0
+    if df1 is not None and df2 is not None:
+        m1, bad1 = _row_match_rate(df1, c1, v2, p1["is_multi_valued"])
+        m2, bad2 = _row_match_rate(df2, c2, v1, p2["is_multi_valued"])
+        for tbl, col, prof, rate, bad, n_rows in ((t1_name, c1, p1, m1, bad1, len(df1)), (t2_name, c2, p2, m2, bad2, len(df2))):
+            if prof["is_multi_valued"]:
+                msg = (f"{tbl}.[{col}] holds several IDs in one cell for {prof['multi_rows']:,} of {n_rows:,} rows "
+                       f"({prof['multi_rate']:.1%}), e.g. '{prof['multi_example']}'. A direct relationship cannot "
+                       f"match those rows, so they silently drop out. Split the column into a bridge table "
+                       f"(one row per ID) and relate {tbl} -> Bridge -> the other table.")
+                if bad:
+                    msg += f" Also {bad:,} rows contain an ID that does not exist in the other table."
+                warnings_list.append(msg)
+            elif rate < 0.99 and (cardinality == "MANY-to-MANY"
+                                  or (cardinality == "ONE-to-MANY" and tbl == many_side)):
+                # optional 1:0..1 links (orders vs sessions) are expected to be partial, so only the
+                # repeating side of a 1:M link is expected to match fully
+                warnings_list.append(
+                    f"{bad:,} of {n_rows:,} rows in {tbl}.[{col}] ({1 - rate:.1%}) have no matching key in the other table.")
+    # how well the rows that SHOULD match really do (1.0 when unknown)
+    fit = 1.0
+    if m1 is not None and m2 is not None:
+        if cardinality == "ONE-to-MANY":
+            fit = m1 if many_side == t1_name else m2
+        elif cardinality == "ONE-to-ONE":
+            fit = m1 if len(v1) <= len(v2) else m2          # the smaller (subset) table must fit inside the larger
+        else:
+            fit = min(m1, m2)
+    if p1["is_multi_valued"] or p2["is_multi_valued"]:
+        join_info["Needs bridge table"] = True
+    else:
+        join_info["Needs bridge table"] = False
+
     # ---- ranking -----------------------------------------------------------
     owns = (cardinality == "ONE-to-MANY" and _owns_key(one_side, one_col)) or \
            (cardinality == "ONE-to-ONE" and (_owns_key(t1_name, c1) or _owns_key(t2_name, c2)))
@@ -564,7 +684,11 @@ def evaluate_relationship(
         "Needs INT/STR cast": p1["dtype_kind"] != p2["dtype_kind"],
         "Initial assessment": f"{cardinality} ({status})",
         "Reason": " ".join(reasons),
-        "_score": round(score, 2), "_tier": tier,
+        "Row Match A": m1, "Row Match B": m2, "Warnings": warnings_list,
+        "_score": round(score, 2), "_tier": tier, "_fit": round(fit, 2),
+        # size of the table that holds the repeating side: bigger = closer to the fact table
+        "_child_rows": (prof1["total_rows"] if many_side == t1_name else prof2["total_rows"])
+                       if cardinality == "ONE-to-MANY" else max(prof1["total_rows"], prof2["total_rows"]),
     }
 
 
@@ -646,7 +770,9 @@ def detect_composite_relationships(
                 "Null Rates": "0.0%", "Status": "Confirmed", "Needs INT/STR cast": False,
                 "Initial assessment": "Composite key relationship",
                 "Reason": f"Composite key {fields_c} = {fields_p} ({ov} combinations match, {containment:.0%} containment).",
+                "Row Match A": None, "Row Match B": None, "Warnings": [],
                 "_score": round(conf * 110.0, 2), "_tier": 0, "_parent_size": len(p_set),
+                "_child_rows": c_prof["total_rows"],
             })
     if len(found) > 1:      # same table pair found from both directions: keep the larger parent
         found.sort(key=lambda r: -r["_parent_size"])
@@ -657,6 +783,23 @@ def detect_composite_relationships(
 # --------------------------------------------------------------------------
 # Union candidates (same schema, appended rows) - merged BEFORE profiling
 # --------------------------------------------------------------------------
+def _shares_primary_keys(d1: pd.DataFrame, d2: pd.DataFrame) -> bool:
+    """True if a column that is unique in BOTH tables (an ID) holds mostly the same values in both.
+    Appended tables (Orders 2019 / Orders 2020) have different IDs; a snapshot of the same records does not."""
+    by_norm = {norm_str(c): c for c in d2.columns}
+    for c1 in d1.columns:
+        c2 = by_norm.get(norm_str(c1))
+        if c2 is None or not is_key_name(c1):
+            continue
+        s1, s2 = d1[c1].dropna(), d2[c2].dropna()
+        if len(s1) < 2 or len(s2) < 2 or not s1.is_unique or not s2.is_unique:
+            continue
+        v1, v2 = set(norm_series(s1)), set(norm_series(s2))
+        if len(v1 & v2) / max(min(len(v1), len(v2)), 1) >= 0.5:
+            return True
+    return False
+
+
 def detect_union_candidates(tables: Dict[str, pd.DataFrame]) -> Dict[str, str]:
     names = list(tables)
     raw: Dict[str, str] = {}
@@ -676,6 +819,8 @@ def detect_union_candidates(tables: Dict[str, pd.DataFrame]) -> Dict[str, str]:
             same_order = cols1 == cols2
             if not (share_name or same_order):
                 continue
+            if _shares_primary_keys(tables[n1], tables[n2]):
+                continue            # same keys in both = a subset/snapshot, appending would double-count rows
             smaller, larger = (n1, n2) if len(tables[n1]) <= len(tables[n2]) else (n2, n1)
             raw[smaller] = larger
     resolved: Dict[str, str] = {}
@@ -708,6 +853,14 @@ def apply_unions(tables: Dict[str, pd.DataFrame], union_candidates: Dict[str, st
 # Main engine
 # --------------------------------------------------------------------------
 def detect_all_relationships(tables: Dict[str, pd.DataFrame]) -> Dict[str, Any]:
+    _ROW_CACHE.clear()
+    try:
+        return _detect_all_relationships(tables)
+    finally:
+        _ROW_CACHE.clear()            # free the normalised copies of big tables
+
+
+def _detect_all_relationships(tables: Dict[str, pd.DataFrame]) -> Dict[str, Any]:
     table_names = list(tables.keys())
     union_candidates = detect_union_candidates(tables)
     work = apply_unions(tables, union_candidates)
@@ -739,8 +892,12 @@ def detect_all_relationships(tables: Dict[str, pd.DataFrame]) -> Dict[str, Any]:
             if not has_good_single:
                 candidate_pairs.extend(detect_composite_relationships(n1, prof1, df1, n2, prof2, df2))
 
-    # real parent->child keys first, descriptive joins next, many-to-many last
-    candidate_pairs.sort(key=lambda p: (p["_tier"], -p["_score"]))
+    # Real parent->child keys first. Scores within ~3 points are treated as ties; then the edge whose
+    # rows really match wins (a 661-row subset must hang on its parent, not on the fact table), then the
+    # edge whose repeating side is the BIGGER table wins, so order_items->orders is chosen over the
+    # tiny order_item_refunds->orders (a subset table must never become the bridge to its parent).
+    candidate_pairs.sort(key=lambda p: (p["_tier"], -int(p["_score"] // 3), -p.get("_fit", 1.0),
+                                        -p.get("_child_rows", 0), -p["_score"]))
 
     parent = {n: n for n in work_names}
 
@@ -780,6 +937,22 @@ def detect_all_relationships(tables: Dict[str, pd.DataFrame]) -> Dict[str, Any]:
         connected.add(e["Table A"])
         connected.add(e["Table B"])
 
+    # a subset snapshot (all its keys AND all its columns already exist in a bigger table)
+    redundant_tables: Dict[str, str] = {}
+    for e in tree:
+        if e.get("Cardinality") != "ONE-to-ONE" or not e.get("Subset Note"):
+            continue
+        na, nb = e["Table A"], e["Table B"]
+        ka = len(profiles[na]["columns"][e["Field A"]]["values_set"])
+        kb = len(profiles[nb]["columns"][e["Field B"]]["values_set"])
+        small, large = (na, nb) if ka < kb else (nb, na)
+        cs = {norm_str(c) for c in work[small].columns}
+        cl = {norm_str(c) for c in work[large].columns}
+        if cs <= cl:
+            redundant_tables[small] = large
+            e["Redundant Note"] = (f"'{small}' has no columns that '{large}' lacks: it looks like a snapshot "
+                                   f"subset. Leave it out unless its values differ from '{large}'.")
+
     disconnected: Dict[str, str] = {}
     for n in table_names:
         if n in union_candidates:
@@ -808,6 +981,7 @@ def detect_all_relationships(tables: Dict[str, pd.DataFrame]) -> Dict[str, Any]:
         "pairs": candidate_pairs, "tree": tree, "profiles": profiles,
         "union_candidates": union_candidates, "disconnected": disconnected,
         "connected_tables": connected, "junction_tables": junction_tables,
+        "redundant_tables": redundant_tables,
         "rejected": near_misses,
     }
 
@@ -889,6 +1063,8 @@ def generate_tableau_guide(tree: List[Dict[str, Any]], disconnected: Dict[str, s
             )
             if flipped:
                 dcard = "M:1" if dcard == "1:M" else ("1:M" if dcard == "M:1" else dcard)
+            if dcard == "1:1" and p.get("Optional Cardinality"):
+                dcard = p["Optional Cardinality"]
 
             notes = []
             if p.get("Status") != "Confirmed" and p.get("Confidence", 1.0) < 0.70:
@@ -899,6 +1075,12 @@ def generate_tableau_guide(tree: List[Dict[str, Any]], disconnected: Dict[str, s
 
             lines.append(f"{i}. Drag {child} next to {parent}")
             lines.append(f"   {match_str}  |  {dcard}  |  Logical (Noodle){note_txt}")
+            for w in p.get("Warnings", []):
+                lines.append(f"   ! {w}")
+            if p.get("Subset Note"):
+                lines.append(f"   Note: {p['Subset Note']}")
+            if p.get("Redundant Note"):
+                lines.append(f"   Note: {p['Redundant Note']}")
 
         if junction_tables:
             lines.append("")
@@ -949,6 +1131,12 @@ def generate_tableau_guide(tree: List[Dict[str, Any]], disconnected: Dict[str, s
             line += f"\n   Logical vs Physical Join: {p['Join Comparison']}"
         if p.get("Needs INT/STR cast"):
             line += "\n   Note: Data types differ. Use relationship calculation (e.g. INT([Field]))."
+        for w in p.get("Warnings", []):
+            line += f"\n   WARNING: {w}"
+        if p.get("Subset Note"):
+            line += f"\n   Note: {p['Subset Note']}"
+        if p.get("Redundant Note"):
+            line += f"\n   Note: {p['Redundant Note']}"
         lines.append(line)
         lines.append("")
 
