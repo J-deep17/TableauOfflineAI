@@ -56,8 +56,8 @@ if sys.platform == 'darwin':
         bundle_identifier='com.jdeep17.tableauofflineai',
         info_plist={
             'NSHighResolutionCapable': True,
-            'CFBundleShortVersionString': '1.1.0',
-            'CFBundleVersion': '1.1.0',
+            'CFBundleShortVersionString': '1.0.0',
+            'CFBundleVersion': '1.0.0',
         },
     )
 else:

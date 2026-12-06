@@ -585,6 +585,39 @@ class TestRegressions(unittest.TestCase):
         finally:
             app.destroy()
 
+    def test_hardware_recommendations_and_preset(self):
+        import TableauOfflineAI as app_mod
+        self.assertEqual(app_mod.recommend_hardware_tier(8, 0.0, False), "entry")
+        self.assertEqual(app_mod.recommend_hardware_tier(24, 6.0, False), "mid")
+        self.assertEqual(app_mod.recommend_hardware_tier(32, 12.0, False), "high")
+        self.assertEqual(app_mod.recommend_hardware_tier(64, 24.0, False), "workstation")
+        self.assertEqual(app_mod.recommend_hardware_tier(16, 11.2, True), "mid")
+        self.assertEqual(app_mod.recommend_hardware_tier(36, 25.2, True), "high")
+        self.assertEqual(app_mod.recommend_hardware_tier(64, 44.8, True), "workstation")
+
+        txt = app_mod.format_hardware_recommendation(
+            "mid",
+            specs={"os": "Windows", "ram_gb": 23.7, "cpu_cores": 16, "gpu_name": "RTX 4050", "vram_gb": 6.0, "is_apple_silicon": False}
+        )
+        self.assertIn("Qwen 2.5 7B Instruct", txt)
+        self.assertIn("Max Concurrent Predictions: 1", txt)
+
+        app = app_mod.App()
+        app.withdraw()
+        try:
+            app.v_hw_tier.set(app_mod.HARDWARE_TIERS["entry"]["label"])
+            app._render_hw_guide()
+            guide = app.hw_guide_txt.get("1.0", "end")
+            self.assertIn("Qwen 2.5 3B Instruct", guide)
+
+            app.v_hw_tier.set(app_mod.HARDWARE_TIERS["mid"]["label"])
+            app._apply_hw_preset()
+            self.assertEqual(app.v_max.get(), str(app_mod.HARDWARE_TIERS["mid"]["app_preset"]["max_tokens"]))
+            self.assertEqual(app.v_facts.get(), str(app_mod.HARDWARE_TIERS["mid"]["app_preset"]["facts_budget"]))
+            self.assertEqual(app.v_to.get(), str(app_mod.HARDWARE_TIERS["mid"]["app_preset"]["timeout"]))
+        finally:
+            app.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -164,6 +164,298 @@ def _detect_system_dark():
 
 FORMULAS = exam_formatter.FORMULAS
 
+HARDWARE_TIER_ORDER = ("entry", "mid", "high", "workstation")
+
+HARDWARE_TIERS = {
+    "entry": {
+        "label": "Entry Laptop (8 GB RAM / CPU or <=4 GB GPU)",
+        "models": [
+            "Qwen 2.5 3B Instruct (Q4_K_M, ~2.0 GB) - fastest on CPU/iGPU (~15-30s)",
+            "Qwen 3.5 4B / Qwen 3 4B (Q4_K_M, ~2.7 GB) - turn Thinking OFF for exam speed",
+            "Llama 3.2 3B Instruct (Q4_K_M, ~2.0 GB) - light & fast",
+        ],
+        "lm_settings": [
+            ("Context Length", "6144 (or 8192 max)"),
+            ("Max Concurrent Predictions", "1 (never 4 - saves 4x RAM/VRAM)"),
+            ("GPU Offload", "Max layers that fit (0 if no dedicated GPU; auto Metal on Mac)"),
+            ("Unified KV Cache", "OFF"),
+            ("Offload KV Cache to GPU", "ON if >=4 GB VRAM, else OFF"),
+            ("Flash Attention / KV Cache Quant", "ON / Q8_0 (if available)"),
+            ("Reasoning / Thinking", "OFF (thinking loops add 2-4 min on CPU/iGPU)"),
+            ("Unused Models", "Eject embedding models (e.g. nomic-embed)"),
+        ],
+        "app_preset": {"max_tokens": 1000, "facts_budget": 5500, "timeout": 300},
+        "note": "Avoid 7B+ or 27B models on <=4 GB VRAM/CPU - spilling into system RAM drops speed to ~2-4 tok/s.",
+    },
+    "mid": {
+        "label": "Standard Laptop (6-8 GB GPU VRAM, or 16 GB MacBook M-series)",
+        "models": [
+            "Qwen 2.5 7B Instruct (Q4_K_M, ~4.7 GB) - BEST speed & accuracy (~5-15s)",
+            "Qwen 3.5 4B (Q4_K_M, ~2.7 GB) - leaves extra VRAM headroom on 6 GB GPUs (~4-10s)",
+            "Qwen 2.5 Coder 7B Instruct (Q4_K_M, ~4.7 GB) - great for LOD/formula syntax",
+            "Qwen 3 8B (Q4_K_M, ~5.0 GB) - disable Thinking/Reasoning for fast replies",
+        ],
+        "lm_settings": [
+            ("Context Length", "8192 (covers ~4.5K-6K exam prompts cleanly)"),
+            ("Max Concurrent Predictions", "1 (critical: 4 quadruples KV cache VRAM)"),
+            ("GPU Offload", "Max / ALL layers on GPU (target 0% CPU fallback)"),
+            ("Unified KV Cache", "OFF (not needed for 1 slot)"),
+            ("Offload KV Cache to GPU", "ON"),
+            ("Flash Attention / KV Cache Quant", "ON / Q8_0 (keeps 7B-8B inside 6-8 GB VRAM)"),
+            ("Reasoning / Thinking", "OFF or Budget: Low (prevents 1,000+ token waits)"),
+            ("Unused Models", "Eject embedding models (Tableau Offline AI ignores them)"),
+        ],
+        "app_preset": {"max_tokens": 1400, "facts_budget": 7500, "timeout": 240},
+        "note": "14B/27B models (9-18 GB) overflow 6-8 GB VRAM onto CPU RAM and slow down to ~3-5 tok/s (180s+).",
+    },
+    "high": {
+        "label": "High-VRAM Laptop / Mac (12-16 GB GPU VRAM, or 24-36 GB MacBook)",
+        "models": [
+            "Qwen 2.5 14B Instruct (Q4_K_M, ~9.0 GB) - TOP pick (~10-25s, high accuracy)",
+            "Qwen 3 14B (Q4_K_M, ~9.3 GB) - set Thinking OFF/Low for fast exam answers",
+            "Qwen 3.5 9B (Q4_K_M, ~5.8 GB) - ultra-fast (~5-10s)",
+        ],
+        "lm_settings": [
+            ("Context Length", "12288 (or 8192 for extra speed)"),
+            ("Max Concurrent Predictions", "1"),
+            ("GPU Offload", "Max / ALL layers on GPU"),
+            ("Unified KV Cache", "OFF"),
+            ("Offload KV Cache to GPU", "ON"),
+            ("Flash Attention", "ON"),
+            ("Reasoning / Thinking", "OFF or Budget: Low"),
+            ("Unused Models", "Eject embedding models"),
+        ],
+        "app_preset": {"max_tokens": 1800, "facts_budget": 9000, "timeout": 240},
+        "note": "Fits 14B models completely in GPU memory; 27B+ models still overflow 12-16 GB VRAM.",
+    },
+    "workstation": {
+        "label": "Workstation / Max Mac (24+ GB GPU VRAM, or 48+ GB MacBook Pro/Max)",
+        "models": [
+            "Qwen 3.5 27B / Qwen 3 32B (Q4_K_M, ~17-20 GB) - fits cleanly in 24+ GB VRAM",
+            "Qwen 2.5 32B Instruct (Q4_K_M, ~19.8 GB) - fast non-thinking answers",
+            "Qwen 2.5 14B Instruct (Q4_K_M, ~9.0 GB) - for near-instant <10s responses",
+        ],
+        "lm_settings": [
+            ("Context Length", "16384"),
+            ("Max Concurrent Predictions", "1"),
+            ("GPU Offload", "Max / ALL layers on GPU"),
+            ("Unified KV Cache", "OFF"),
+            ("Offload KV Cache to GPU", "ON"),
+            ("Reasoning / Thinking", "Low / Medium (avoid unlimited thinking if latency matters)"),
+            ("Unused Models", "Eject embedding models"),
+        ],
+        "app_preset": {"max_tokens": 2000, "facts_budget": 12000, "timeout": 300},
+        "note": "Ensure all layers stay in VRAM; cap Reasoning effort if responses exceed ~30s.",
+    },
+}
+
+
+def recommend_hardware_tier(ram_gb=8.0, vram_gb=0.0, is_apple_silicon=False):
+    """Map system RAM and GPU VRAM to the best LM Studio model/settings tier."""
+    try:
+        ram = float(ram_gb or 0.0)
+    except (TypeError, ValueError):
+        ram = 0.0
+    try:
+        vram = float(vram_gb or 0.0)
+    except (TypeError, ValueError):
+        vram = 0.0
+
+    if is_apple_silicon:
+        if ram >= 48:
+            return "workstation"
+        if ram >= 24:
+            return "high"
+        if ram >= 14:
+            return "mid"
+        return "entry"
+
+    if vram >= 20.0:
+        return "workstation"
+    if vram >= 10.0:
+        return "high"
+    if vram >= 5.5:
+        return "mid"
+    return "entry"
+
+
+def detect_hardware_specs():
+    """Detect OS, RAM, CPU cores, and GPU/VRAM without blocking or flashing console windows."""
+    import platform
+    import subprocess
+
+    os_name = "macOS" if sys.platform == "darwin" else ("Windows" if sys.platform == "win32" else platform.system())
+    cpu_cores = os.cpu_count() or 0
+    ram_gb = 0.0
+    vram_gb = 0.0
+    gpu_name = "Integrated / Unknown GPU"
+    is_apple_silicon = False
+
+    # 1. Total system RAM
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            class _MEMSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            mem = _MEMSTATUSEX()
+            mem.dwLength = ctypes.sizeof(_MEMSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+                ram_gb = round(mem.ullTotalPhys / (1024 ** 3), 1)
+        except Exception:  # noqa: BLE001
+            pass
+    elif sys.platform == "darwin":
+        try:
+            res = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=2)
+            if res.returncode == 0 and res.stdout.strip().isdigit():
+                ram_gb = round(int(res.stdout.strip()) / (1024 ** 3), 1)
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        kb = int(line.split()[1])
+                        ram_gb = round(kb / (1024 ** 2), 1)
+                        break
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 2. GPU / VRAM detection
+    if sys.platform == "darwin":
+        try:
+            arch = platform.machine().lower()
+            res = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, timeout=2)
+            brand = (res.stdout or "").strip()
+            if "arm" in arch or "apple" in brand.lower():
+                is_apple_silicon = True
+                gpu_name = f"{brand or 'Apple Silicon'} (Unified Memory)"
+                vram_gb = round(ram_gb * 0.7, 1) if ram_gb > 0 else 0.0
+            elif brand:
+                gpu_name = brand
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        run_kw = {"capture_output": True, "text": True, "timeout": 2}
+        if sys.platform == "win32":
+            run_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        try:
+            res = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                **run_kw
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                best_mb = -1.0
+                for line in res.stdout.strip().splitlines():
+                    parts = [p.strip() for p in line.split(",")]
+                    if len(parts) >= 2:
+                        try:
+                            mb = float(parts[1])
+                        except ValueError:
+                            mb = 0.0
+                        if mb > best_mb:
+                            best_mb = mb
+                            gpu_name = parts[0]
+                            vram_gb = round(mb / 1024.0, 1)
+        except Exception:  # noqa: BLE001
+            pass
+
+        if sys.platform == "win32" and vram_gb <= 0.0:
+            try:
+                import winreg
+                cls_key = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+                best_bytes = 0
+                best_name = ""
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, cls_key) as root_k:
+                    for idx in range(16):
+                        try:
+                            sub_name = winreg.EnumKey(root_k, idx)
+                        except OSError:
+                            break
+                        if not sub_name.isdigit():
+                            continue
+                        try:
+                            with winreg.OpenKey(root_k, sub_name) as sk:
+                                desc, _ = winreg.QueryValueEx(sk, "DriverDesc")
+                                try:
+                                    qmem, _ = winreg.QueryValueEx(sk, "HardwareInformation.qwMemorySize")
+                                    qbytes = int.from_bytes(qmem, "little") if isinstance(qmem, bytes) else int(qmem)
+                                except Exception:  # noqa: BLE001
+                                    qbytes = 0
+                                if qbytes > best_bytes or (not best_name and desc):
+                                    best_bytes = max(best_bytes, qbytes)
+                                    best_name = str(desc)
+                        except OSError:
+                            continue
+                if best_name:
+                    gpu_name = best_name
+                if best_bytes > 0:
+                    vram_gb = round(best_bytes / (1024 ** 3), 1)
+            except Exception:  # noqa: BLE001
+                pass
+
+    tier = recommend_hardware_tier(ram_gb, vram_gb, is_apple_silicon=is_apple_silicon)
+    return {
+        "os": os_name,
+        "cpu_cores": cpu_cores,
+        "ram_gb": ram_gb,
+        "vram_gb": vram_gb,
+        "gpu_name": gpu_name,
+        "is_apple_silicon": is_apple_silicon,
+        "tier": tier,
+    }
+
+
+def format_hardware_recommendation(tier_key, specs=None):
+    """Build a readable recommendation summary for a hardware tier."""
+    key = tier_key if tier_key in HARDWARE_TIERS else "mid"
+    info = HARDWARE_TIERS[key]
+    preset = info["app_preset"]
+    lines = [f"TIER: {info['label']}", ""]
+    if specs:
+        vram_txt = (
+            f"~{specs['vram_gb']:.1f} GB Metal Unified"
+            if specs.get("is_apple_silicon")
+            else (f"{specs['vram_gb']:.1f} GB VRAM" if specs.get("vram_gb", 0) > 0 else "CPU / Shared Memory")
+        )
+        lines.append(
+            f"Detected PC/Mac: {specs.get('os', '')} | {specs.get('ram_gb', 0):.1f} GB RAM | "
+            f"{specs.get('cpu_cores', 0)} CPU cores | {specs.get('gpu_name', 'Unknown')} ({vram_txt})"
+        )
+        if not specs.get("is_apple_silicon") and specs.get("vram_gb", 0) < 5.5 and specs.get("ram_gb", 0) >= 15:
+            lines.append("Heads up: 16+ GB system RAM detected, but GPU VRAM is <5.5 GB - stay <=4B (or 7B Q4 on CPU) for usable speed.")
+        lines.append("")
+
+    lines.append("1. RECOMMENDED LM STUDIO MODELS (Pick 1):")
+    for m in info["models"]:
+        lines.append(f"  * {m}")
+    lines.append("")
+    lines.append("2. RECOMMENDED LM STUDIO SETTINGS (Load & Inference):")
+    for k, v in info["lm_settings"]:
+        lines.append(f"  * {k}: {v}")
+    lines.append("")
+    lines.append("3. RECOMMENDED TABLEAU OFFLINE AI APP SETTINGS (Click 'Apply App Preset'):")
+    lines.append(
+        f"  * Max Output Tokens: {preset['max_tokens']}  |  "
+        f"Facts Budget: {preset['facts_budget']} chars  |  "
+        f"Timeout: {preset['timeout']}s"
+    )
+    lines.append("")
+    lines.append(f"TIP: {info['note']}")
+    return "\n".join(lines)
+
 
 
 def load_cfg():
@@ -341,12 +633,14 @@ class App(tk.Tk):
                                     selectbackground=p["select_bg"], selectforeground=p["select_fg"])
         if hasattr(self, "canvas"):
             self.canvas.configure(background=p["canvas_bg"], highlightbackground=p["border"])
-        for tw_name in ("guide_txt", "q_txt", "ans_txt", "cf_box"):
+        for tw_name in ("guide_txt", "q_txt", "ans_txt", "cf_box", "hw_guide_txt"):
             tw = getattr(self, tw_name, None)
             if tw is not None:
                 bg = p["surface_alt"] if tw_name == "cf_box" else p["surface"]
                 tw.configure(background=bg, foreground=p["fg"], insertbackground=p["fg"],
                              selectbackground=p["select_bg"], selectforeground=p["select_fg"])
+        if hasattr(self, "hw_guide_txt"):
+            self._configure_hw_guide_tags(is_dark)
         if hasattr(self, "ans_txt"):
             exam_formatter.configure_exam_tags(self.ans_txt, dark_mode=is_dark)
         if hasattr(self, "composer_outer"):
@@ -412,6 +706,11 @@ class App(tk.Tk):
         menubar.add_cascade(label="View", menu=view_menu)
 
         help_menu = tk.Menu(menubar, tearoff=0)
+        help_menu.add_command(
+            label="Recommended Models & LM Studio Guide...",
+            command=self._open_hw_guide
+        )
+        help_menu.add_separator()
         help_menu.add_command(
             label="About",
             command=lambda: messagebox.showinfo(
@@ -759,6 +1058,123 @@ class App(tk.Tk):
         ttk.Button(bf, text="Save Settings", command=self._save_cfg).pack(side="left", padx=8)
         self.conn_lbl = ttk.Label(grp, text="", wraplength=880)
         self.conn_lbl.grid(row=theme_row + 2, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        # Hardware-aware LM Studio Recommendations
+        hw_grp = ttk.LabelFrame(f, text="Recommended Models & LM Studio Settings (Based on Laptop Resources)", padding=10)
+        hw_grp.pack(fill="both", expand=True, pady=(12, 0))
+
+        hw_top = ttk.Frame(hw_grp)
+        hw_top.pack(fill="x", pady=(0, 6))
+        self.hw_specs = None
+        self.hw_tier_labels = ["Auto (Detected)"] + [HARDWARE_TIERS[k]["label"] for k in HARDWARE_TIER_ORDER]
+        self.v_hw_tier = tk.StringVar(value="Auto (Detected)")
+        ttk.Label(hw_top, text="Hardware Profile:").pack(side="left")
+        hw_cb = ttk.Combobox(hw_top, textvariable=self.v_hw_tier, values=self.hw_tier_labels, state="readonly", width=52)
+        hw_cb.pack(side="left", padx=(6, 8))
+        hw_cb.bind("<<ComboboxSelected>>", lambda _e: self._render_hw_guide())
+        ttk.Button(hw_top, text="Re-Detect PC/Mac", command=self._detect_hw_async).pack(side="left")
+        ttk.Button(hw_top, text="Apply App Preset", command=self._apply_hw_preset).pack(side="left", padx=6)
+        ttk.Button(hw_top, text="Copy Guide", command=lambda: self._copy(self.hw_guide_txt.get("1.0", "end"))).pack(side="left")
+
+        self.hw_status_lbl = ttk.Label(hw_grp, text="Detecting system RAM & GPU VRAM...", style="Muted.TLabel")
+        self.hw_status_lbl.pack(fill="x", pady=(0, 6))
+
+        hw_txt_wrap = ttk.Frame(hw_grp)
+        hw_txt_wrap.pack(fill="both", expand=True)
+        self.hw_guide_txt = tk.Text(
+            hw_txt_wrap, wrap="word", height=12, font=(MONO_FONT, 9),
+            relief="solid", borderwidth=1, highlightthickness=0, padx=10, pady=8, state="disabled"
+        )
+        hw_sb = ttk.Scrollbar(hw_txt_wrap, orient="vertical", command=self.hw_guide_txt.yview)
+        self.hw_guide_txt.configure(yscrollcommand=hw_sb.set)
+        hw_sb.pack(side="right", fill="y")
+        self.hw_guide_txt.pack(side="left", fill="both", expand=True)
+        self._configure_hw_guide_tags(self.dark_mode)
+        self._detect_hw_async()
+
+    def _selected_hw_tier_key(self):
+        sel = self.v_hw_tier.get() if hasattr(self, "v_hw_tier") else "Auto (Detected)"
+        for k in HARDWARE_TIER_ORDER:
+            if HARDWARE_TIERS[k]["label"] == sel:
+                return k
+        if self.hw_specs and self.hw_specs.get("tier") in HARDWARE_TIERS:
+            return self.hw_specs["tier"]
+        return "mid"
+
+    def _configure_hw_guide_tags(self, dark=False):
+        if not hasattr(self, "hw_guide_txt"):
+            return
+        acc = "#60a5fa" if dark else "#0969da"
+        ok = "#4ade80" if dark else "#116329"
+        warn = "#fbbf24" if dark else "#9a6700"
+        self.hw_guide_txt.tag_configure("hw_head", font=(UI_FONT, 10, "bold"), foreground=acc)
+        self.hw_guide_txt.tag_configure("hw_tier", font=(UI_FONT, 10, "bold"), foreground=ok)
+        self.hw_guide_txt.tag_configure("hw_tip", font=(UI_FONT, 9, "bold"), foreground=warn)
+
+    def _render_hw_guide(self):
+        if not hasattr(self, "hw_guide_txt"):
+            return
+        tier_key = self._selected_hw_tier_key()
+        specs_to_show = self.hw_specs if self.v_hw_tier.get() == "Auto (Detected)" else None
+        text = format_hardware_recommendation(tier_key, specs=specs_to_show)
+        self.hw_guide_txt.config(state="normal")
+        self.hw_guide_txt.delete("1.0", "end")
+        for line in text.splitlines():
+            tag = ()
+            if line.startswith("TIER:"):
+                tag = ("hw_tier",)
+            elif line.startswith(("1. ", "2. ", "3. ")):
+                tag = ("hw_head",)
+            elif line.startswith(("TIP:", "Heads up:")):
+                tag = ("hw_tip",)
+            self.hw_guide_txt.insert("end", line + "\n", tag)
+        self.hw_guide_txt.config(state="disabled")
+
+    def _detect_hw_async(self):
+        if hasattr(self, "hw_status_lbl"):
+            self.hw_status_lbl.config(text="Detecting system RAM & GPU VRAM...")
+
+        def work():
+            specs = detect_hardware_specs()
+            def apply_ui():
+                try:
+                    if not self.winfo_exists():
+                        return
+                    self.hw_specs = specs
+                    tier_lbl = HARDWARE_TIERS[specs["tier"]]["label"]
+                    vram_txt = (
+                        f"~{specs['vram_gb']:.1f} GB Metal"
+                        if specs.get("is_apple_silicon")
+                        else (f"{specs['vram_gb']:.1f} GB VRAM" if specs.get("vram_gb", 0) > 0 else "No dGPU detected")
+                    )
+                    if hasattr(self, "hw_status_lbl"):
+                        self.hw_status_lbl.config(
+                            text=f"Detected: {specs['os']} | {specs['ram_gb']:.1f} GB RAM | {specs['gpu_name']} ({vram_txt})  ->  {tier_lbl}"
+                        )
+                    self._render_hw_guide()
+                except tk.TclError:
+                    pass
+            self.post(apply_ui)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_hw_preset(self):
+        tier_key = self._selected_hw_tier_key()
+        info = HARDWARE_TIERS[tier_key]
+        preset = info["app_preset"]
+        self.v_max.set(str(preset["max_tokens"]))
+        self.v_facts.set(str(preset["facts_budget"]))
+        self.v_to.set(str(preset["timeout"]))
+        self._save_cfg()
+        if hasattr(self, "conn_lbl"):
+            self.conn_lbl.config(
+                text=f"Applied {tier_key.title()} app preset (Max tokens={preset['max_tokens']}, Facts={preset['facts_budget']}, Timeout={preset['timeout']}s).",
+                foreground=self.palette["ok_fg"]
+            )
+
+    def _open_hw_guide(self):
+        self.nb.select(2)
+        self._detect_hw_async()
 
     def _tab_cheats(self, nb):
         f = ttk.Frame(nb, padding=8)

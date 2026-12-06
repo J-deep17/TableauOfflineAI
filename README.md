@@ -66,6 +66,21 @@ All aggregations, LOD checks, table calculations, and relationship metrics are c
 
 ---
 
+## Recommended LM Studio Models & Settings (By Hardware)
+
+The **Settings** tab inside the app automatically detects your RAM / GPU VRAM and recommends a matching setup (with a 1-click **Apply App Preset** button). General recommendations:
+
+| Hardware Tier | Best Models (`Q4_K_M`) | LM Studio Load & Inference Settings |
+|---|---|---|
+| **Entry Laptop** (8 GB RAM / CPU or <=4 GB GPU) | `Qwen 2.5 3B Instruct` (~2.0 GB), `Qwen 3.5 4B` / `Qwen 3 4B` (Thinking OFF) | Context `6144`, Concurrent Predictions `1`, Unified KV Cache `OFF`, Reasoning/Thinking `OFF` |
+| **Standard Laptop** (6–8 GB GPU VRAM, or 16 GB MacBook M-series) | `Qwen 2.5 7B Instruct` (~4.7 GB, ~5–15s), `Qwen 3.5 4B` (~2.7 GB), `Qwen 2.5 Coder 7B Instruct` | Context `8192`, Concurrent Predictions `1`, **GPU Offload Max (All layers)**, Offload KV Cache `ON`, Flash Attention `ON`, Thinking `OFF`/Low |
+| **High-VRAM Laptop / Mac** (12–16 GB VRAM, or 24–36 GB MacBook) | `Qwen 2.5 14B Instruct` (~9.0 GB), `Qwen 3 14B` (Thinking OFF/Low), `Qwen 3.5 9B` | Context `12288` (or `8192`), Concurrent Predictions `1`, **GPU Offload Max**, Offload KV Cache `ON` |
+| **Workstation / Max Mac** (24+ GB VRAM, or 48+ GB MacBook Pro/Max) | `Qwen 3.5 27B` / `Qwen 3 32B` (~17–20 GB), `Qwen 2.5 32B Instruct` | Context `16384`, Concurrent Predictions `1`, **GPU Offload Max**, Reasoning `Low`/`Medium` |
+
+> **Performance Tip:** Eject unused embedding models (like `nomic-embed`) from LM Studio, and keep **Max Concurrent Predictions = 1** so all GPU VRAM stays available for fast generation.
+
+---
+
 ## Requirements
 
 - Windows 10/11 or macOS with Python 3.10+ (when running from source or building)
