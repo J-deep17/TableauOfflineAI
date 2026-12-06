@@ -671,6 +671,99 @@ class TestRegressions(unittest.TestCase):
         finally:
             app.destroy()
 
+    def test_twbx_generation_roundtrip_and_ui(self):
+        import os
+        import tempfile
+        import xml.etree.ElementTree as ET
+        import zipfile
+        import loader
+        import twbx_builder
+        import TableauOfflineAI as app_mod
+
+        orders = pd.DataFrame({
+            "Order ID": ["O1", "O2", "O3", "O4"],
+            "Customer ID": ["C1", "C1", "C2", "C3"],
+            "Order Date": pd.to_datetime(["2024-01-01", "2024-02-01", "2024-03-01", "2024-04-01"]),
+            "Category": ["Candy", "Choc", "Candy", "Choc"],
+            "Sales": [100.0, 200.0, 150.0, 250.0],
+            "Profit": [25.0, 40.0, 30.0, 60.0],
+        })
+        customers = pd.DataFrame({
+            "Customer ID": ["C1", "C2", "C3"],
+            "Region": ["East", "West", "East"],
+        })
+        answer_md = (
+            "### QUESTION\nShow total Sales by Category colored by Region.\n\n"
+            "### FIELDS TO USE\n* Dimension: `[Category]`\n* Measure: `[Sales]` (SUM)\n\n"
+            "### STEP-BY-STEP SOLUTION\n"
+            "1. Drag `[Category]` -> Rows.\n"
+            "2. Drag `[Sales]` -> Columns.\n"
+            "3. Set Marks to Bar.\n"
+            "4. Drag `[Region]` -> Color.\n\n"
+            "### CALCULATED FIELD\n"
+            "Field Name: Profit Ratio\n"
+            "Formula:\n```tableau\nSUM([Profit]) / SUM([Sales])\n```\n"
+        )
+
+        with tempfile.TemporaryDirectory() as d:
+            out_twbx = os.path.join(d, "generated_exam.twbx")
+            res = twbx_builder.generate_twbx(
+                out_twbx,
+                {"Orders": orders, "Customers": customers},
+                question="Show total Sales by Category",
+                answer_md=answer_md,
+            )
+            self.assertEqual(res["relationships"], 1)
+            self.assertIn("Profit Ratio", res["calculated_fields"])
+            self.assertGreaterEqual(len(res["worksheets"]), 2)
+            self.assertEqual(res["dashboards"], ["Tableau Offline AI Dashboard"])
+
+            # Verify valid ZIP & XML structure + round-trip via loader.smart_load_file
+            with zipfile.ZipFile(out_twbx, "r") as zf:
+                names = zf.namelist()
+                self.assertIn("generated_exam.twb", names)
+                self.assertIn("Data/Orders.csv", names)
+                self.assertIn("Data/Customers.csv", names)
+                root = ET.fromstring(zf.read("generated_exam.twb"))
+                self.assertGreaterEqual(len(root.findall("./worksheets/worksheet")), 2)
+                self.assertEqual(len(root.findall("./dashboards/dashboard")), 1)
+                self.assertTrue(root.findall(".//datasource-dependencies"))
+
+            loaded = loader.smart_load_file(out_twbx)
+            loaded_names = {item["name"] for item in loaded}
+            self.assertEqual(loaded_names, {"Orders", "Customers"})
+            wb_info = loaded[0]["workbook_info"]
+            ds = wb_info["datasources"][0]
+            self.assertEqual(len(ds["logical_relationships"]), 1)
+            self.assertTrue(any(cf["name"] == "Profit Ratio" for cf in ds["calculated_fields"]))
+
+            # Also verify auto-bridging in twbx_builder when multi-valued IDs exist
+            artists = pd.DataFrame({"ConstituentID": [1, 2, 3], "Name": ["A1", "A2", "A3"]})
+            artworks = pd.DataFrame({"ObjectID": [10, 11], "ConstituentID": ["1, 2", "2, 3"], "Title": ["T1", "T2"]})
+            moma_twbx = os.path.join(d, "moma_bridged.twbx")
+            moma_res = twbx_builder.generate_twbx(moma_twbx, {"Artists": artists, "Artworks": artworks})
+            self.assertTrue(any(t.endswith("_Bridge") for t in moma_res["tables"]))
+            self.assertEqual(moma_res["relationships"], 2)
+
+            # UI smoke test for build_and_open_twbx
+            app = app_mod.App()
+            app.withdraw()
+            try:
+                app.all_tables["Orders"] = orders
+                app.all_tables["Customers"] = customers
+                app.table_meta["Orders"] = {"source_path": "orders.csv", "raw_shape": orders.shape, "clean_shape": orders.shape}
+                app.table_meta["Customers"] = {"source_path": "cust.csv", "raw_shape": customers.shape, "clean_shape": customers.shape}
+                app.tbl_list.insert("end", "Orders", "Customers")
+                app.tbl_list.selection_set(0, "end")
+                app._on_table_select()
+                app.raw_answer = answer_md
+                ui_twbx = os.path.join(d, "ui_out.twbx")
+                ui_res = app.build_and_open_twbx(out_path=ui_twbx, auto_open=False)
+                self.assertIsNotNone(ui_res)
+                self.assertTrue(os.path.exists(ui_twbx))
+            finally:
+                app.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

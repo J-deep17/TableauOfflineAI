@@ -18,9 +18,9 @@ All aggregations, LOD checks, table calculations, and relationship metrics are c
   - Automatically detects primary/foreign keys, directional/optional cardinality (`1:1`, `1:0..1`, `1:M`, `M:1`, `M:M`), union candidates (without double-counting snapshot subsets), multi-ID columns (with row-level coverage & in-app **Export Bridge Table...** CSV export), and bridge tables.
   - Compares Tableau Logical Relationships (noodles) vs. Physical Joins (`Inner`, `Left`, `Right`, `Full Outer`).
   - Generates a clean, canvas-ordered **Tableau Data Source Steps** guide (with an optional **Show detailed reasons** toggle).
-- **Tableau Workbook (`.twb` / `.twbx`) & Spreadsheet Support**:
-  - Loads multi-sheet Excel files (`.xlsx`, `.xlsm`, `.xls`), CSVs (smart header detection, currency/percent cleaning, summary-row removal), and `.twb` / `.twbx` workbooks.
-  - Inspects workbook data sources, physical joins, logical relationships, parameters, calculated fields, and embedded `.twbx` data files.
+- **Tableau Workbook (`.twb` / `.twbx`) Import & Auto-Builder**:
+  - **Import**: Loads `.twb` / `.twbx` workbooks to inspect data source schemas, physical joins, logical relationships, parameters, calculated fields, and embedded `.twbx` data files.
+  - **Export / Auto-Build (`.twbx`)**: Click **Build .twbx (Tableau)...** in **Data Model** or **Exam Assistant** (or **File -> Export Tableau Workbook (.twbx)...**) to auto-generate a packaged `.twbx` containing your related tables (with automatic bridge tables if needed), extracted Calculated Fields, starter/solution Worksheets (`Rows`, `Columns`, `Marks`), and a combined Dashboard ready to open in **Tableau Public Desktop (2024.1.2+)** or Tableau Desktop.
 - **Exam Assistant (ChatGPT/Claude-Style Workspace)**:
   - Interactive **Schema Summary** (tables, roles, row/column counts, PK/FK keys, and join cardinality) visible before clicking **Send / Solve**.
   - Multi-turn conversation with `Enter` to send, `Shift+Enter` for newline, quick follow-up buttons, and 1-click **Copy Answer**, **Copy Steps**, and **Copy Formula**.

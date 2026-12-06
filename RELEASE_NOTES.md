@@ -18,7 +18,8 @@ All aggregations, LOD checks, table calculations, and relationship metrics are c
 - Automatically detects system RAM, CPU cores, and GPU VRAM (Windows / macOS Apple Silicon / Linux) inside **Settings -> Recommended Models & LM Studio Settings** (and **Help -> Recommended Models & LM Studio Guide...**).
 - Recommends the fastest local models (`Q4_K_M`) and optimal LM Studio settings (`Context Length`, `Max Concurrent Predictions = 1`, `GPU Offload`, `Reasoning / Thinking` guidance) for your hardware, with a 1-click **Apply App Preset** button.
 
-### 3. Tableau Workbook (`.twb` / `.twbx`) & Smart Spreadsheet Support
+### 3. Tableau Workbook (`.twb` / `.twbx`) Import, Auto-Builder & Smart Spreadsheet Support
+- **Auto-Build `.twbx` Workbooks (`Build .twbx (Tableau)...`)**: Packages your active tables, logical relationships (including auto-generated bridge tables when needed), extracted Calculated Fields, solution/starter Worksheets (`Rows`, `Columns`, `Marks`), and an executive Dashboard into a `.twbx` ready to open directly in **Tableau Public Desktop (2024.1.2+)** or Tableau Desktop.
 - Parses `.twb` XML and `.twbx` archives for data source schemas, physical joins, logical relationships (`<object-graph>`), parameters, calculated fields, and embedded data files, plus multi-sheet Excel/CSV cleaning and **Workbook Details...** inspection.
 - **Strict Relationship Accuracy, Bridge Table Warnings & CSV Export**:
   - Measures real row-level match coverage, labels partial 1:1 relationships as `1:0..1` (subset extensions), avoids double-counting snapshot subsets as Unions, prioritizes real fact-to-parent links (e.g. Maven `order_items` -> `orders`), and flags multi-valued ID cells (e.g. `"6969, 8134"`) with UI warnings and a 1-click **Export Bridge Table...** CSV button in the **Data Model** tab.

@@ -27,6 +27,7 @@ import exam_formatter
 import llm
 import loader
 import relationship_engine
+import twbx_builder
 
 APP_NAME = "Tableau Offline AI"
 CFG_PATH = os.path.join(os.path.expanduser("~"), ".tableau_offline_ai.json")
@@ -770,6 +771,7 @@ class App(tk.Tk):
         file_menu.add_command(label="Add Data / Workbook Files...", accelerator=accel_o, command=self.add_files)
         file_menu.add_command(label="Save Transcript...", command=self.save_chat)
         file_menu.add_command(label="Export Drag Guide...", command=lambda: self._save_text(self.guide_txt.get("1.0", "end"), "tableau_guide.txt"))
+        file_menu.add_command(label="Export Tableau Workbook (.twbx)...", command=self.build_and_open_twbx)
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self._on_close)
         menubar.add_cascade(label="File", menu=file_menu)
@@ -989,6 +991,10 @@ class App(tk.Tk):
             bf, text="Export Bridge Table...", command=self.export_bridge_table, state="disabled"
         )
         self.export_bridge_btn.pack(side="left", padx=2)
+        self.build_twbx_model_btn = ttk.Button(
+            bf, text="Build .twbx (Tableau)...", command=self.build_and_open_twbx
+        )
+        self.build_twbx_model_btn.pack(side="left", padx=6)
         self.detailed_guide_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             bf, text="Show detailed reasons",
@@ -1115,6 +1121,10 @@ class App(tk.Tk):
         ttk.Button(tb_bar, text="Copy Answer", command=lambda: self._copy(self._answer_text())).pack(side="left", padx=(6, 0))
         ttk.Button(tb_bar, text="Copy Steps", command=self._copy_steps).pack(side="left", padx=4)
         ttk.Button(tb_bar, text="Copy Formula", command=self._copy_formula).pack(side="left", padx=4)
+        self.build_twbx_chat_btn = ttk.Button(
+            tb_bar, text="Build .twbx (Tableau)...", command=self.build_and_open_twbx
+        )
+        self.build_twbx_chat_btn.pack(side="left", padx=4)
         ttk.Button(tb_bar, text="Save...", command=self.save_chat).pack(side="right")
         ttk.Button(tb_bar, text="Verified Facts...", command=self.show_facts).pack(side="right", padx=4)
 
@@ -2280,6 +2290,84 @@ class App(tk.Tk):
         if hasattr(self, "model_lbl"):
             self.model_lbl.config(text=log_msg, foreground=self.palette["ok_fg"])
         return save_path
+
+    def build_and_open_twbx(self, out_path=None, auto_open=None):
+        """Build a packaged .twbx (schema + calcs + worksheets + dashboard) and optionally open it."""
+        tables = self.selected_tables()
+        if not tables:
+            messagebox.showinfo(APP_NAME, "Add files and select at least one table first.")
+            return None
+        non_empty = {n: df for n, df in tables.items() if len(df) > 0 and len(df.columns) > 0}
+        if not non_empty:
+            messagebox.showinfo(
+                APP_NAME,
+                "Selected tables only contain schema metadata (0 rows). Load CSV/Excel data to build a .twbx."
+            )
+            return None
+
+        self._ensure_model(tables)
+        analysis = self.model_cache.get("analysis", {})
+        question = ""
+        answer_md = getattr(self, "raw_answer", "") or ""
+        for msg in reversed(getattr(self, "chat_history", [])):
+            if not answer_md and msg.get("role") == "assistant":
+                answer_md = msg.get("content", "")
+            if not question and msg.get("role") == "user":
+                question = msg.get("content", "")
+            if question and answer_md:
+                break
+        if not question and hasattr(self, "q_txt"):
+            question = self.q_txt.get("1.0", "end").strip()
+
+        save_path = out_path
+        if save_path is None:
+            save_path = filedialog.asksaveasfilename(
+                title="Save Tableau Packaged Workbook",
+                initialfile="TableauOfflineAI_Workbook.twbx",
+                defaultextension=".twbx",
+                filetypes=[("Tableau Packaged Workbook", "*.twbx"), ("Tableau Workbook XML", "*.twb")],
+            )
+        if not save_path:
+            return None
+
+        wb_infos = self._active_workbook_infos()
+        try:
+            res = twbx_builder.generate_twbx(
+                save_path, tables, analysis=analysis, question=question, answer_md=answer_md, wb_infos=wb_infos
+            )
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror(APP_NAME, f"Could not generate Tableau workbook:\n{e}")
+            return None
+
+        summary = (
+            f"Generated {os.path.basename(save_path)} ({len(res['tables'])} table(s), "
+            f"{res['relationships']} relationship(s), {len(res['worksheets'])} sheet(s), "
+            f"{len(res['dashboards'])} dashboard)."
+        )
+        self.status_lbl.config(text=summary, foreground=self.palette["ok_fg"])
+        if hasattr(self, "model_lbl"):
+            self.model_lbl.config(text=summary, foreground=self.palette["ok_fg"])
+
+        should_open = auto_open
+        if should_open is None and out_path is None:
+            details = (
+                f"{summary}\n\n"
+                f"Worksheets: {', '.join(res['worksheets'])}\n"
+                f"Dashboard: {', '.join(res['dashboards'])}\n"
+                + (f"Calculated Fields: {', '.join(res['calculated_fields'])}\n" if res["calculated_fields"] else "")
+                + "\nOpen in Tableau Public / Desktop now?"
+            )
+            should_open = messagebox.askyesno(APP_NAME, details)
+
+        if should_open:
+            ok, msg = twbx_builder.open_in_tableau(save_path)
+            if not ok:
+                messagebox.showinfo(
+                    APP_NAME,
+                    f"Saved workbook to:\n{save_path}\n\nCould not auto-launch Tableau ({msg}). "
+                    "Open Tableau Public Desktop and use File -> Open."
+                )
+        return res
 
     def _pick_bridge_candidate(self, cands):
         win = tk.Toplevel(self)
