@@ -559,6 +559,32 @@ class TestRegressions(unittest.TestCase):
         long_guide = engine.guide_text(res["tree"], res["disconnected"], res["junction_tables"], detailed=True)
         self.assertIn("Key Uniqueness:", long_guide)
 
+    def test_dark_mode_theme_switching(self):
+        import TableauOfflineAI as app_mod
+        import exam_formatter
+        app = app_mod.App()
+        app.withdraw()
+        try:
+            app.apply_theme("dark")
+            self.assertTrue(app.dark_mode)
+            self.assertEqual(app.cfg["theme"], "dark")
+            self.assertEqual(app.ans_txt.cget("background"), app_mod.DARK_PALETTE["surface"])
+            self.assertEqual(app.q_txt.cget("background"), app_mod.DARK_PALETTE["surface"])
+            self.assertEqual(app.canvas.cget("background"), app_mod.DARK_PALETTE["canvas_bg"])
+            self.assertTrue(getattr(app.ans_txt, "_exam_dark_mode", False))
+            self.assertEqual(app.ans_txt.tag_cget("base", "foreground"), "#e6edf3")
+
+            exam_formatter.append_user_message(app.ans_txt, "Test dark message", "14:00")
+            self.assertTrue(getattr(app.ans_txt, "_exam_dark_mode", False))
+
+            app.apply_theme("light")
+            self.assertFalse(app.dark_mode)
+            self.assertEqual(app.cfg["theme"], "light")
+            self.assertEqual(app.ans_txt.cget("background"), app_mod.LIGHT_PALETTE["surface"])
+            self.assertEqual(app.ans_txt.tag_cget("base", "foreground"), "#1f2328")
+        finally:
+            app.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

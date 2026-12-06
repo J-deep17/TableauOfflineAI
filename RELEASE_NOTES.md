@@ -1,9 +1,12 @@
-## Tableau Offline AI v1.1.0 — Windows Native UI, TWB/TWBX & Exam Engine Upgrade
+## Tableau Offline AI v1.1.0 — Windows & macOS, Dark Mode, TWB/TWBX & Exam Engine Upgrade
 
 ### What's New in v1.1.0
 
-#### 1. Native Windows Desktop UI & ChatGPT/Claude-Style Exam Assistant
-- **Standard Windows Desktop Styling**: Native Windows `vista` theme, top menu bar (`File`, `Edit`, `View`, `Help`), resizable horizontal splitter (`Dataset Explorer` + workspace tabs), and persistent bottom status bar.
+#### 1. Native Desktop UI, Dark Mode & MacBook Support
+- **Windows & macOS Builds**: Release includes standalone `TableauOfflineAI.exe` (Windows) and `TableauOfflineAI-macOS.zip` (`TableauOfflineAI.app` for MacBook), plus `RUN_WITHOUT_BUILDING.bat` and `RUN_MACOS.command`.
+- **Light, Dark & Match System Themes**: Switch themes anytime via `View -> Dark Mode` or `Settings -> Appearance Theme` across all tabs, dialogs, ERD diagrams, and chat transcripts.
+- **Application Icon & Windows Metadata**: Custom multi-resolution application icon (`app_icon.ico` / `app_icon.png`) for the executable, window title bar, and taskbar, with embedded Windows `1.1.0.0` version metadata.
+- **Standard Windows Desktop Styling**: Native `vista`/`aqua` light theme and crisp dark `clam` theme, top menu bar (`File`, `Edit`, `View`, `Help`), resizable horizontal splitter (`Dataset Explorer` + workspace tabs), and persistent bottom status bar.
 - **ChatGPT/Claude-Style Prompt Composer**: Fixed bottom message box (`Enter` to send, `Shift+Enter` for newline) with quick follow-up buttons (`Shelf Placement`, `Formula`, `Fix Error`, `Explain`) and clean message blocks.
 - **Interactive Schema Summary Before Solve**: Collapsible summary table in **Exam Assistant** showing detected tables, roles (`Fact`, `Dimension`, `Bridge`, `TWB Schema`), row/column counts, primary/foreign keys, and join cardinality before clicking **Send / Solve** (double-click a table to inspect columns and insert `[Field]` names).
 - **Concise Data Source Drag Guide**: Simplified default **Tableau Data Source Steps** showing base table, drag order, join keys, cardinality, and noodle/type-cast notes (with an optional **Show detailed reasons** toggle).

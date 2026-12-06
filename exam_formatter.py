@@ -9,7 +9,11 @@ Provides:
 4. Extractors: Extracts clean text, steps-only, and formulas for 1-click exam copying.
 """
 import re
+import sys
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+UI_FONT = "Helvetica Neue" if sys.platform == "darwin" else "Segoe UI"
+MONO_FONT = "Menlo" if sys.platform == "darwin" else "Consolas"
 
 # Categories for the Formula Cheat Sheet
 FORMULA_CATEGORIES = [
@@ -362,61 +366,100 @@ def validate_formula_fields(formula_item: Dict[str, Any], active_columns: Set[st
     return "ready", "Ready in dataset"
 
 
-def configure_exam_tags(text_widget: Any) -> None:
-    """Configure clean Windows desktop typography and structured tags on a Tkinter Text widget."""
-    text_widget.tag_configure("base", font=("Segoe UI", 10), foreground="#1f2328")
+def configure_exam_tags(text_widget: Any, dark_mode: Optional[bool] = None) -> None:
+    """Configure clean desktop typography and structured tags for Light or Dark mode."""
+    if dark_mode is None:
+        dark_mode = bool(getattr(text_widget, "_exam_dark_mode", False))
+    else:
+        text_widget._exam_dark_mode = bool(dark_mode)
 
-    # Clean standard section headings (consistent Windows accent blue / dark slate, no rainbow bars)
-    hdr_cfg = {"font": ("Segoe UI", 10, "bold"), "foreground": "#005a9e",
-               "background": "#f3f4f6", "spacing1": 10, "spacing3": 3, "lmargin1": 6, "lmargin2": 6}
+    if dark_mode:
+        fg_main = "#e6edf3"
+        fg_bold = "#ffffff"
+        fg_muted = "#9ca3af"
+        hdr_bg = "#262b33"
+        hdr_fg = "#60a5fa"
+        ooo_fg = "#f59e0b"
+        tip_fg = "#d1d5db"
+        shelf_fg, shelf_bg = "#93c5fd", "#1c2d40"
+        field_fg, field_bg = "#f3f4f6", "#2d333b"
+        code_fg, code_bg = "#e6edf3", "#252a32"
+        box_bg = "#22272e"
+        ok_fg = "#4ade80"
+        ooo_box_fg = "#fbbf24"
+        user_bg = "#252c38"
+        bot_bg = "#1e1e1e"
+        div_fg = "#30363d"
+    else:
+        fg_main = "#1f2328"
+        fg_bold = "#111827"
+        fg_muted = "#605e5c"
+        hdr_bg = "#f3f4f6"
+        hdr_fg = "#005a9e"
+        ooo_fg = "#8a4b00"
+        tip_fg = "#323130"
+        shelf_fg, shelf_bg = "#004578", "#e5f1fb"
+        field_fg, field_bg = "#1f2328", "#ededed"
+        code_fg, code_bg = "#1f2328", "#f5f5f5"
+        box_bg = "#f8f9fa"
+        ok_fg = "#107c10"
+        ooo_box_fg = "#6b3e00"
+        user_bg = "#f3f6fb"
+        bot_bg = "#ffffff"
+        div_fg = "#e5e7eb"
+
+    text_widget.tag_configure("base", font=(UI_FONT, 10), foreground=fg_main)
+
+    hdr_cfg = {"font": (UI_FONT, 10, "bold"), "foreground": hdr_fg,
+               "background": hdr_bg, "spacing1": 10, "spacing3": 3, "lmargin1": 6, "lmargin2": 6}
     text_widget.tag_configure("h_task", **hdr_cfg)
     text_widget.tag_configure("h_fields", **hdr_cfg)
     text_widget.tag_configure("h_steps", **hdr_cfg)
     text_widget.tag_configure("h_result", **hdr_cfg)
     text_widget.tag_configure("h_calc", **hdr_cfg)
-    text_widget.tag_configure("h_ooo", font=("Segoe UI", 10, "bold"), foreground="#8a4b00",
-                              background="#f3f4f6", spacing1=10, spacing3=3, lmargin1=6, lmargin2=6)
-    text_widget.tag_configure("h_tip", font=("Segoe UI", 10, "bold"), foreground="#323130",
-                              background="#f3f4f6", spacing1=10, spacing3=3, lmargin1=6, lmargin2=6)
+    text_widget.tag_configure("h_ooo", font=(UI_FONT, 10, "bold"), foreground=ooo_fg,
+                              background=hdr_bg, spacing1=10, spacing3=3, lmargin1=6, lmargin2=6)
+    text_widget.tag_configure("h_tip", font=(UI_FONT, 10, "bold"), foreground=tip_fg,
+                              background=hdr_bg, spacing1=10, spacing3=3, lmargin1=6, lmargin2=6)
     text_widget.tag_configure("h_generic", **hdr_cfg)
 
     # Numbered Steps & Bullets
-    text_widget.tag_configure("step_num", font=("Segoe UI", 10, "bold"), foreground="#005a9e")
-    text_widget.tag_configure("step_row", font=("Segoe UI", 10), foreground="#1f2328",
+    text_widget.tag_configure("step_num", font=(UI_FONT, 10, "bold"), foreground=hdr_fg)
+    text_widget.tag_configure("step_row", font=(UI_FONT, 10), foreground=fg_main,
                               lmargin1=14, lmargin2=36, spacing1=2, spacing3=2)
-    text_widget.tag_configure("bullet_dot", font=("Segoe UI", 10, "bold"), foreground="#005a9e")
-    text_widget.tag_configure("bullet_row", font=("Segoe UI", 10), foreground="#1f2328",
+    text_widget.tag_configure("bullet_dot", font=(UI_FONT, 10, "bold"), foreground=hdr_fg)
+    text_widget.tag_configure("bullet_row", font=(UI_FONT, 10), foreground=fg_main,
                               lmargin1=14, lmargin2=28, spacing1=2, spacing3=2)
 
-    # Inline Elements (subtle Windows-style code/shelf highlights)
-    text_widget.tag_configure("shelf_pill", font=("Segoe UI", 9, "bold"), foreground="#004578",
-                              background="#e5f1fb")
-    text_widget.tag_configure("field_pill", font=("Consolas", 9, "bold"), foreground="#1f2328",
-                              background="#ededed")
-    text_widget.tag_configure("arrow", font=("Segoe UI", 10, "bold"), foreground="#605e5c")
-    text_widget.tag_configure("bold_inline", font=("Segoe UI", 10, "bold"), foreground="#111827")
-    text_widget.tag_configure("normal_inline", font=("Segoe UI", 10), foreground="#1f2328")
+    # Inline Elements
+    text_widget.tag_configure("shelf_pill", font=(UI_FONT, 9, "bold"), foreground=shelf_fg,
+                              background=shelf_bg)
+    text_widget.tag_configure("field_pill", font=(MONO_FONT, 9, "bold"), foreground=field_fg,
+                              background=field_bg)
+    text_widget.tag_configure("arrow", font=(UI_FONT, 10, "bold"), foreground=fg_muted)
+    text_widget.tag_configure("bold_inline", font=(UI_FONT, 10, "bold"), foreground=fg_bold)
+    text_widget.tag_configure("normal_inline", font=(UI_FONT, 10), foreground=fg_main)
 
     # Formula & Callout Blocks
-    text_widget.tag_configure("code_block", font=("Consolas", 10), foreground="#1f2328",
-                              background="#f5f5f5", lmargin1=20, lmargin2=20, spacing1=2, spacing3=2)
-    text_widget.tag_configure("tip_box", font=("Segoe UI", 10), foreground="#323130",
-                              background="#f8f9fa", lmargin1=12, lmargin2=12, spacing1=3, spacing3=3, rmargin=12)
-    text_widget.tag_configure("calc_none", font=("Segoe UI", 10), foreground="#107c10",
-                              background="#f8f9fa", lmargin1=12, lmargin2=12, spacing1=3, spacing3=3)
-    text_widget.tag_configure("result_box", font=("Segoe UI", 10), foreground="#1f2328",
-                              background="#fafafa", lmargin1=12, lmargin2=12, spacing1=3, spacing3=3)
-    text_widget.tag_configure("ooo_box", font=("Segoe UI", 10), foreground="#6b3e00",
-                              background="#fafafa", lmargin1=12, lmargin2=12, spacing1=3, spacing3=3, rmargin=12)
+    text_widget.tag_configure("code_block", font=(MONO_FONT, 10), foreground=code_fg,
+                              background=code_bg, lmargin1=20, lmargin2=20, spacing1=2, spacing3=2)
+    text_widget.tag_configure("tip_box", font=(UI_FONT, 10), foreground=tip_fg,
+                              background=box_bg, lmargin1=12, lmargin2=12, spacing1=3, spacing3=3, rmargin=12)
+    text_widget.tag_configure("calc_none", font=(UI_FONT, 10), foreground=ok_fg,
+                              background=box_bg, lmargin1=12, lmargin2=12, spacing1=3, spacing3=3)
+    text_widget.tag_configure("result_box", font=(UI_FONT, 10), foreground=fg_main,
+                              background=box_bg, lmargin1=12, lmargin2=12, spacing1=3, spacing3=3)
+    text_widget.tag_configure("ooo_box", font=(UI_FONT, 10), foreground=ooo_box_fg,
+                              background=box_bg, lmargin1=12, lmargin2=12, spacing1=3, spacing3=3, rmargin=12)
 
     # Chat Transcript Tags (ChatGPT / Claude style message blocks)
-    text_widget.tag_configure("chat_user_hdr", font=("Segoe UI", 9, "bold"), foreground="#005a9e",
-                              background="#f3f6fb", spacing1=8, spacing3=2, lmargin1=10, lmargin2=10, rmargin=10)
-    text_widget.tag_configure("chat_user_msg", font=("Segoe UI", 10), foreground="#1f2328",
-                              background="#f3f6fb", lmargin1=12, lmargin2=12, rmargin=10, spacing1=2, spacing3=8)
-    text_widget.tag_configure("chat_bot_hdr", font=("Segoe UI", 9, "bold"), foreground="#1f2328",
-                              background="#ffffff", spacing1=10, spacing3=3, lmargin1=6, lmargin2=6)
-    text_widget.tag_configure("chat_divider", font=("Segoe UI", 9), foreground="#e5e7eb",
+    text_widget.tag_configure("chat_user_hdr", font=(UI_FONT, 9, "bold"), foreground=hdr_fg,
+                              background=user_bg, spacing1=8, spacing3=2, lmargin1=10, lmargin2=10, rmargin=10)
+    text_widget.tag_configure("chat_user_msg", font=(UI_FONT, 10), foreground=fg_main,
+                              background=user_bg, lmargin1=12, lmargin2=12, rmargin=10, spacing1=2, spacing3=8)
+    text_widget.tag_configure("chat_bot_hdr", font=(UI_FONT, 9, "bold"), foreground=fg_bold,
+                              background=bot_bg, spacing1=10, spacing3=3, lmargin1=6, lmargin2=6)
+    text_widget.tag_configure("chat_divider", font=(UI_FONT, 9), foreground=div_fg,
                               spacing1=6, spacing3=6)
 
 

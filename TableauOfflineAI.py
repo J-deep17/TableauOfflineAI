@@ -38,6 +38,9 @@ def log_error(text):
             f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\n" + text + "\n" + "-" * 60 + "\n")
     except Exception:  # noqa: BLE001
         pass
+UI_FONT = "Helvetica Neue" if sys.platform == "darwin" else "Segoe UI"
+MONO_FONT = "Menlo" if sys.platform == "darwin" else "Consolas"
+
 DEFAULT_CFG = {
     "base_url": "http://localhost:1234/v1",
     "model": "Auto-detect model",
@@ -45,7 +48,119 @@ DEFAULT_CFG = {
     "max_tokens": 1800,
     "facts_budget": 9000,
     "timeout": 300,
+    "theme": "light",
 }
+
+LIGHT_PALETTE = {
+    "bg": "#f3f3f3",
+    "surface": "#ffffff",
+    "surface_alt": "#f6f8fa",
+    "border": "#d1d5db",
+    "composer_border": "#b8c0cc",
+    "fg": "#1f2328",
+    "fg_muted": "#5a5a5a",
+    "accent": "#0067c0",
+    "select_bg": "#0078d4",
+    "select_fg": "#ffffff",
+    "canvas_bg": "#fafafa",
+    "card_bg": "#ffffff",
+    "card_head_bg": "#e8f1fa",
+    "card_head_fg": "#1b3a57",
+    "card_border": "#9aa6b5",
+    "card_sub": "#5a6574",
+    "card_field": "#303844",
+    "card_key": "#107c10",
+    "line_ok": "#0067c0",
+    "line_warn": "#9a5700",
+    "pill_bg": "#f3f7fc",
+    "pill_outline": "#9ec5e8",
+    "pill_fg": "#004578",
+    "pill_warn_bg": "#fdf6eb",
+    "pill_warn_outline": "#e0b36a",
+    "pill_warn_fg": "#7a4400",
+    "ok_fg": "#107c10",
+    "warn_fg": "#8a4b00",
+    "err_fg": "#a80000",
+    "union_bg": "#fdf6eb",
+    "union_fg": "#7a4400",
+    "union_border": "#c58b32",
+    "disc_bg": "#f3f4f6",
+    "disc_fg": "#4b5563",
+    "disc_border": "#b0b7c0",
+    "bridge_bg": "#eef7ee",
+    "bridge_fg": "#107c10",
+    "bridge_border": "#5ca65c",
+    "menu_bg": "#f3f3f3",
+    "menu_fg": "#1f2328",
+}
+
+DARK_PALETTE = {
+    "bg": "#181a1f",
+    "surface": "#1e2027",
+    "surface_alt": "#252830",
+    "border": "#323741",
+    "composer_border": "#3f4654",
+    "fg": "#e6edf3",
+    "fg_muted": "#9ca3af",
+    "accent": "#3b82f6",
+    "select_bg": "#2563eb",
+    "select_fg": "#ffffff",
+    "canvas_bg": "#16181d",
+    "card_bg": "#21252d",
+    "card_head_bg": "#263244",
+    "card_head_fg": "#dbeafe",
+    "card_border": "#3d4656",
+    "card_sub": "#9ca3af",
+    "card_field": "#d1d5db",
+    "card_key": "#4ade80",
+    "line_ok": "#60a5fa",
+    "line_warn": "#f59e0b",
+    "pill_bg": "#1e293b",
+    "pill_outline": "#3b82f6",
+    "pill_fg": "#93c5fd",
+    "pill_warn_bg": "#2d2417",
+    "pill_warn_outline": "#d97706",
+    "pill_warn_fg": "#fbbf24",
+    "ok_fg": "#4ade80",
+    "warn_fg": "#fbbf24",
+    "err_fg": "#f87171",
+    "union_bg": "#2d2417",
+    "union_fg": "#fbbf24",
+    "union_border": "#b45309",
+    "disc_bg": "#262932",
+    "disc_fg": "#9ca3af",
+    "disc_border": "#4b5563",
+    "bridge_bg": "#182b20",
+    "bridge_fg": "#4ade80",
+    "bridge_border": "#22c55e",
+    "menu_bg": "#202229",
+    "menu_fg": "#e6edf3",
+}
+
+
+def _detect_system_dark():
+    if sys.platform == "win32":
+        try:
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+            ) as k:
+                val, _ = winreg.QueryValueEx(k, "AppsUseLightTheme")
+                return int(val) == 0
+        except Exception:  # noqa: BLE001
+            return False
+    if sys.platform == "darwin":
+        try:
+            import subprocess
+            res = subprocess.run(
+                ["defaults", "read", "-g", "AppleInterfaceStyle"],
+                capture_output=True, text=True, timeout=2
+            )
+            return "dark" in (res.stdout or "").lower()
+        except Exception:  # noqa: BLE001
+            return False
+    return False
 
 FORMULAS = exam_formatter.FORMULAS
 
@@ -80,6 +195,11 @@ class App(tk.Tk):
         self.title(APP_NAME)
         self.geometry("1180x740")
         self.minsize(960, 600)
+        self.cfg = load_cfg()
+        self.dark_mode = False
+        self.palette = dict(LIGHT_PALETTE)
+        self.theme_var = tk.StringVar(value=str(self.cfg.get("theme", "light")).lower())
+        self.dark_menu_var = tk.BooleanVar(value=False)
         self._apply_window_icon()
         self._configure_styles()
         self.q = queue.Queue()
@@ -94,23 +214,26 @@ class App(tk.Tk):
         self.current_state = None
         self.stopped = False
         self.last_facts = ""
-        self.cfg = load_cfg()
         self.chat_history = []
         self.schema_summary_visible = True
         llm.configure_error_logging(LOG_PATH)
         self._build_menu()
         self._build_ui()
+        self.apply_theme(self.theme_var.get())
         self.bind("<Control-o>", lambda _e: self.add_files())
+        if sys.platform == "darwin":
+            self.bind("<Command-o>", lambda _e: self.add_files())
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.after(100, self._drain)
+        self._drain_id = self.after(100, self._drain)
 
     def _apply_window_icon(self):
-        try:
-            ico = _resource_path("app_icon.ico")
-            if os.path.exists(ico):
-                self.iconbitmap(default=ico)
-        except Exception:  # noqa: BLE001
-            pass
+        if sys.platform == "win32":
+            try:
+                ico = _resource_path("app_icon.ico")
+                if os.path.exists(ico):
+                    self.iconbitmap(default=ico)
+            except Exception:  # noqa: BLE001
+                pass
         try:
             png = _resource_path("app_icon.png")
             if os.path.exists(png):
@@ -119,29 +242,143 @@ class App(tk.Tk):
         except Exception:  # noqa: BLE001
             pass
 
-    def _configure_styles(self):
+    @staticmethod
+    def _set_win_titlebar_dark(win, dark):
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            win.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+            val = ctypes.c_int(1 if dark else 0)
+            for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / Win10)
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _configure_styles(self, dark=False):
         style = ttk.Style(self)
-        for theme_name in ("vista", "winnative", "xpnative", "clam"):
+        if dark:
+            preferred = ("clam", "alt", "default")
+        elif sys.platform == "darwin":
+            preferred = ("aqua", "clam", "default")
+        else:
+            preferred = ("vista", "winnative", "xpnative", "clam")
+        for theme_name in preferred:
             if theme_name in style.theme_names():
                 try:
                     style.theme_use(theme_name)
                     break
                 except tk.TclError:
                     continue
-        style.configure(".", font=("Segoe UI", 9))
-        style.configure("TLabel", font=("Segoe UI", 9))
-        style.configure("TButton", font=("Segoe UI", 9), padding=(8, 4))
-        style.configure("TLabelframe.Label", font=("Segoe UI", 9, "bold"), foreground="#1f2328")
-        style.configure("TNotebook.Tab", font=("Segoe UI", 9), padding=(12, 5))
-        style.configure("Treeview", font=("Segoe UI", 9), rowheight=24)
-        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
-        style.configure("Status.TLabel", font=("Segoe UI", 9), foreground="#323130")
+
+        p = DARK_PALETTE if dark else LIGHT_PALETTE
+        style.configure(".", font=(UI_FONT, 9), background=p["bg"], foreground=p["fg"])
+        style.configure("TFrame", background=p["bg"])
+        style.configure("TLabelframe", background=p["bg"], foreground=p["fg"], bordercolor=p["border"])
+        style.configure("TLabelframe.Label", font=(UI_FONT, 9, "bold"), background=p["bg"], foreground=p["fg"])
+        style.configure("TLabel", font=(UI_FONT, 9), background=p["bg"], foreground=p["fg"])
+        style.configure("Muted.TLabel", font=(UI_FONT, 9), background=p["bg"], foreground=p["fg_muted"])
+        style.configure("Status.TLabel", font=(UI_FONT, 9), background=p["bg"], foreground=p["fg"])
+        style.configure("TCheckbutton", background=p["bg"], foreground=p["fg"], font=(UI_FONT, 9))
+        style.configure("TButton", font=(UI_FONT, 9), padding=(8, 4))
+        style.configure("TNotebook", background=p["bg"], bordercolor=p["border"])
+        style.configure("TNotebook.Tab", font=(UI_FONT, 9), padding=(12, 5))
+        style.configure("Treeview", font=(UI_FONT, 9), rowheight=24,
+                        background=p["surface"], fieldbackground=p["surface"], foreground=p["fg"])
+        style.configure("Treeview.Heading", font=(UI_FONT, 9, "bold"))
+        style.configure("TSeparator", background=p["border"])
+
+        if dark:
+            style.configure("TButton", background=p["surface_alt"], foreground=p["fg"], bordercolor=p["border"])
+            style.map("TButton", background=[("active", "#323741"), ("disabled", p["bg"])],
+                      foreground=[("disabled", "#6b7280")])
+            style.configure("TEntry", fieldbackground=p["surface"], foreground=p["fg"],
+                            insertcolor=p["fg"], bordercolor=p["border"])
+            style.configure("TCombobox", fieldbackground=p["surface"], background=p["surface_alt"],
+                            foreground=p["fg"], arrowcolor=p["fg"], bordercolor=p["border"])
+            style.map("TCombobox", fieldbackground=[("readonly", p["surface"])],
+                      foreground=[("readonly", p["fg"])])
+            style.configure("TNotebook.Tab", background=p["surface_alt"], foreground=p["fg_muted"])
+            style.map("TNotebook.Tab", background=[("selected", p["bg"])], foreground=[("selected", p["fg"])])
+            style.configure("Treeview.Heading", background=p["surface_alt"], foreground=p["fg"],
+                            bordercolor=p["border"])
+            style.map("Treeview", background=[("selected", p["select_bg"])], foreground=[("selected", p["select_fg"])])
+            style.map("TCheckbutton", background=[("active", p["bg"])], foreground=[("active", p["fg"])])
+            style.configure("TPanedwindow", background=p["bg"])
+            style.configure("Sash", sashthickness=4, sashrelief="flat")
+
+    def apply_theme(self, mode="light"):
+        mode_norm = (mode or "light").strip().lower()
+        if mode_norm not in ("light", "dark", "system"):
+            mode_norm = "light"
+        is_dark = _detect_system_dark() if mode_norm == "system" else (mode_norm == "dark")
+        self.dark_mode = is_dark
+        self.palette = dict(DARK_PALETTE if is_dark else LIGHT_PALETTE)
+        if hasattr(self, "theme_var"):
+            self.theme_var.set(mode_norm)
+        if hasattr(self, "v_theme"):
+            self.v_theme.set(mode_norm.title())
+        if hasattr(self, "dark_menu_var"):
+            self.dark_menu_var.set(is_dark)
+        self.cfg["theme"] = mode_norm
+
+        p = self.palette
+        self.configure(background=p["bg"])
+        self._configure_styles(dark=is_dark)
+        self._set_win_titlebar_dark(self, is_dark)
+
+        # Update standard Tk widgets that ttk.Style does not touch
+        for menu in getattr(self, "_menus", []):
+            try:
+                menu.configure(background=p["menu_bg"], foreground=p["menu_fg"],
+                               activebackground=p["select_bg"], activeforeground=p["select_fg"])
+            except tk.TclError:
+                pass
+
+        if hasattr(self, "tbl_list"):
+            self.tbl_list.configure(background=p["surface"], foreground=p["fg"],
+                                    selectbackground=p["select_bg"], selectforeground=p["select_fg"])
+        if hasattr(self, "canvas"):
+            self.canvas.configure(background=p["canvas_bg"], highlightbackground=p["border"])
+        for tw_name in ("guide_txt", "q_txt", "ans_txt", "cf_box"):
+            tw = getattr(self, tw_name, None)
+            if tw is not None:
+                bg = p["surface_alt"] if tw_name == "cf_box" else p["surface"]
+                tw.configure(background=bg, foreground=p["fg"], insertbackground=p["fg"],
+                             selectbackground=p["select_bg"], selectforeground=p["select_fg"])
+        if hasattr(self, "ans_txt"):
+            exam_formatter.configure_exam_tags(self.ans_txt, dark_mode=is_dark)
+        if hasattr(self, "composer_outer"):
+            self.composer_outer.configure(background=p["surface"], highlightbackground=p["composer_border"])
+        if hasattr(self, "composer_bar"):
+            self.composer_bar.configure(background=p["surface_alt"])
+        if hasattr(self, "composer_sep"):
+            self.composer_sep.configure(background=p["border"])
+        if hasattr(self, "composer_hint"):
+            self.composer_hint.configure(background=p["surface_alt"], foreground=p["fg_muted"])
+        if hasattr(self, "text_cont"):
+            self.text_cont.configure(background=p["surface"], highlightbackground=p["border"])
+        for lbl_name in ("load_lbl", "zoom_lbl", "metrics_lbl", "schema_hint_lbl", "cheat_hint_lbl", "cheat_active_tbl_lbl"):
+            lbl = getattr(self, lbl_name, None)
+            if lbl is not None:
+                lbl.configure(foreground=p["fg_muted"])
+        if hasattr(self, "cf_name_lbl"):
+            self.cf_name_lbl.configure(foreground=p["fg"])
+        if hasattr(self, "current_model") and self.current_model and self.current_model[0]:
+            self._render_current_model()
+
+    def _toggle_dark_mode(self):
+        target = "dark" if not self.dark_mode else "light"
+        self.apply_theme(target)
+        self._save_cfg()
 
     def _build_menu(self):
         menubar = tk.Menu(self)
+        accel_o = "Cmd+O" if sys.platform == "darwin" else "Ctrl+O"
 
         file_menu = tk.Menu(menubar, tearoff=0)
-        file_menu.add_command(label="Add Data / Workbook Files...", accelerator="Ctrl+O", command=self.add_files)
+        file_menu.add_command(label="Add Data / Workbook Files...", accelerator=accel_o, command=self.add_files)
         file_menu.add_command(label="Save Transcript...", command=self.save_chat)
         file_menu.add_command(label="Export Drag Guide...", command=lambda: self._save_text(self.guide_txt.get("1.0", "end"), "tableau_guide.txt"))
         file_menu.add_separator()
@@ -162,6 +399,13 @@ class App(tk.Tk):
         view_menu.add_command(label="Formula Reference", command=lambda: self.nb.select(3))
         view_menu.add_command(label="Settings", command=lambda: self.nb.select(2))
         view_menu.add_separator()
+        view_menu.add_checkbutton(label="Dark Mode", variable=self.dark_menu_var, command=self._toggle_dark_mode)
+        theme_sub = tk.Menu(view_menu, tearoff=0)
+        theme_sub.add_command(label="Light", command=lambda: (self.apply_theme("light"), self._save_cfg()))
+        theme_sub.add_command(label="Dark", command=lambda: (self.apply_theme("dark"), self._save_cfg()))
+        theme_sub.add_command(label="Match System", command=lambda: (self.apply_theme("system"), self._save_cfg()))
+        view_menu.add_cascade(label="Theme", menu=theme_sub)
+        view_menu.add_separator()
         view_menu.add_command(label="Verified Facts...", command=self.show_facts)
         view_menu.add_command(label="Workbook Details (.twb/.twbx)...", command=self.show_workbook_inspector)
         view_menu.add_command(label="Data Cleaning Log...", command=self.show_cleaning_log)
@@ -177,6 +421,7 @@ class App(tk.Tk):
         )
         menubar.add_cascade(label="Help", menu=help_menu)
 
+        self._menus = [menubar, file_menu, edit_menu, view_menu, theme_sub, help_menu]
         self.config(menu=menubar)
 
     def report_callback_exception(self, exc, val, tb):
@@ -198,7 +443,20 @@ class App(tk.Tk):
             pass
         except Exception as e:  # noqa: BLE001
             messagebox.showerror(APP_NAME, f"Unexpected problem: {e}")
-        self.after(100, self._drain)
+        try:
+            if self.winfo_exists():
+                self._drain_id = self.after(100, self._drain)
+        except tk.TclError:
+            pass
+
+    def destroy(self):
+        if getattr(self, "_drain_id", None):
+            try:
+                self.after_cancel(self._drain_id)
+            except tk.TclError:
+                pass
+            self._drain_id = None
+        super().destroy()
 
     def _on_close(self):
         self._save_cfg()
@@ -211,7 +469,7 @@ class App(tk.Tk):
         status_bar.pack(fill="x", side="bottom")
         self.status_lbl = ttk.Label(status_bar, text="Ready", style="Status.TLabel")
         self.status_lbl.pack(side="left")
-        self.metrics_lbl = ttk.Label(status_bar, text="", foreground="#5a5a5a", font=("Segoe UI", 9))
+        self.metrics_lbl = ttk.Label(status_bar, text="", foreground="#5a5a5a", font=(UI_FONT, 9))
         self.metrics_lbl.pack(side="right")
         ttk.Separator(self, orient="horizontal").pack(fill="x", side="bottom")
 
@@ -363,31 +621,35 @@ class App(tk.Tk):
         self.schema_tv.pack(side="left", fill="x", expand=True)
         self.schema_tv.bind("<Double-1>", self._on_schema_row_dblclick)
 
-        ttk.Label(
+        self.schema_hint_lbl = ttk.Label(
             self.schema_sum_body,
             text="Double-click a table row to inspect columns and insert [Field] names.",
-            foreground="#605e5c", font=("Segoe UI", 8)
-        ).pack(anchor="w", pady=(2, 0))
+            foreground="#605e5c", font=(UI_FONT, 8)
+        )
+        self.schema_hint_lbl.pack(anchor="w", pady=(2, 0))
 
         # 2. BOTTOM: Pack ChatGPT/Claude-style Prompt Composer FIRST so it is ALWAYS visible
-        composer_outer = tk.Frame(
+        self.composer_outer = tk.Frame(
             f, background="#ffffff", highlightbackground="#b8c0cc",
             highlightthickness=1, bd=0
         )
-        composer_outer.pack(side="bottom", fill="x", pady=(6, 0))
+        self.composer_outer.pack(side="bottom", fill="x", pady=(6, 0))
 
         self.q_txt = tk.Text(
-            composer_outer, height=3, wrap="word", font=("Segoe UI", 10),
+            self.composer_outer, height=3, wrap="word", font=(UI_FONT, 10),
             background="#ffffff", foreground="#1f2328", relief="flat",
             borderwidth=0, highlightthickness=0, padx=10, pady=8
         )
         self.q_txt.pack(fill="x")
         self.q_txt.bind("<Return>", self._on_chat_enter)
         self.q_txt.bind("<Control-Return>", lambda _e: (self.solve(), "break")[1])
+        if sys.platform == "darwin":
+            self.q_txt.bind("<Command-Return>", lambda _e: (self.solve(), "break")[1])
 
-        composer_bar = tk.Frame(composer_outer, background="#f6f8fa", padx=8, pady=5)
-        composer_bar.pack(fill="x")
-        tk.Frame(composer_outer, background="#e5e7eb", height=1).pack(fill="x", before=composer_bar)
+        self.composer_bar = tk.Frame(self.composer_outer, background="#f6f8fa", padx=8, pady=5)
+        self.composer_bar.pack(fill="x")
+        self.composer_sep = tk.Frame(self.composer_outer, background="#e5e7eb", height=1)
+        self.composer_sep.pack(fill="x", before=self.composer_bar)
 
         quick_prompts = [
             ("Shelf Placement", "Where exactly do I drag each field on the Tableau canvas?"),
@@ -397,20 +659,21 @@ class App(tk.Tk):
         ]
         for label, q_text in quick_prompts:
             ttk.Button(
-                composer_bar, text=label,
+                self.composer_bar, text=label,
                 command=lambda qt=q_text: self._send_quick_prompt(qt)
             ).pack(side="left", padx=(0, 4))
 
-        ttk.Label(
-            composer_bar, text="Enter to send | Shift+Enter for newline",
-            foreground="#605e5c", background="#f6f8fa", font=("Segoe UI", 8)
-        ).pack(side="left", padx=6)
+        self.composer_hint = ttk.Label(
+            self.composer_bar, text="Enter to send | Shift+Enter for newline",
+            foreground="#605e5c", background="#f6f8fa", font=(UI_FONT, 8)
+        )
+        self.composer_hint.pack(side="left", padx=6)
 
-        self.solve_btn = ttk.Button(composer_bar, text="Send / Solve", width=13, command=self.solve)
+        self.solve_btn = ttk.Button(self.composer_bar, text="Send / Solve", width=13, command=self.solve)
         self.solve_btn.pack(side="right")
-        self.stop_btn = ttk.Button(composer_bar, text="Stop", width=7, command=self.stop, state="disabled")
+        self.stop_btn = ttk.Button(self.composer_bar, text="Stop", width=7, command=self.stop, state="disabled")
         self.stop_btn.pack(side="right", padx=(0, 6))
-        self.pbar = ttk.Progressbar(composer_bar, maximum=1000, mode="determinate", length=140)
+        self.pbar = ttk.Progressbar(self.composer_bar, maximum=1000, mode="determinate", length=140)
         self.pbar.pack(side="right", padx=(0, 8))
 
         # 3. MIDDLE: ChatGPT/Claude-style Conversation Stream (expands to fill remaining space)
@@ -426,16 +689,16 @@ class App(tk.Tk):
         ttk.Button(tb_bar, text="Save...", command=self.save_chat).pack(side="right")
         ttk.Button(tb_bar, text="Verified Facts...", command=self.show_facts).pack(side="right", padx=4)
 
-        text_cont = tk.Frame(chat_wrap, background="#ffffff", highlightbackground="#d1d5db", highlightthickness=1)
-        text_cont.pack(fill="both", expand=True)
+        self.text_cont = tk.Frame(chat_wrap, background="#ffffff", highlightbackground="#d1d5db", highlightthickness=1)
+        self.text_cont.pack(fill="both", expand=True)
 
         self.ans_txt = tk.Text(
-            text_cont, wrap="word", font=("Segoe UI", 10), state="disabled",
+            self.text_cont, wrap="word", font=(UI_FONT, 10), state="disabled",
             background="#ffffff", foreground="#1f2328", relief="flat",
             borderwidth=0, highlightthickness=0, padx=16, pady=12
         )
-        exam_formatter.configure_exam_tags(self.ans_txt)
-        ans_sb = ttk.Scrollbar(text_cont, orient="vertical", command=self.ans_txt.yview)
+        exam_formatter.configure_exam_tags(self.ans_txt, dark_mode=self.dark_mode)
+        ans_sb = ttk.Scrollbar(self.text_cont, orient="vertical", command=self.ans_txt.yview)
         self.ans_txt.configure(yscrollcommand=ans_sb.set)
         ans_sb.pack(side="right", fill="y")
         self.ans_txt.pack(side="left", fill="both", expand=True)
@@ -451,7 +714,7 @@ class App(tk.Tk):
         )
         self.ans_txt.config(state="disabled")
 
-        self.check_lbl = ttk.Label(chat_wrap, text="", wraplength=900, font=("Segoe UI", 9))
+        self.check_lbl = ttk.Label(chat_wrap, text="", wraplength=900, font=(UI_FONT, 9))
         self.check_lbl.pack(fill="x", pady=(4, 0))
 
     def _tab_settings(self, nb):
@@ -463,8 +726,9 @@ class App(tk.Tk):
         self.v_max = tk.StringVar(value=str(self.cfg["max_tokens"]))
         self.v_facts = tk.StringVar(value=str(self.cfg["facts_budget"]))
         self.v_to = tk.StringVar(value=str(self.cfg["timeout"]))
+        self.v_theme = tk.StringVar(value=str(self.cfg.get("theme", "light")).title())
 
-        grp = ttk.LabelFrame(f, text="Local LM Studio Connection & Limits", padding=12)
+        grp = ttk.LabelFrame(f, text="Local LM Studio Connection & Appearance", padding=12)
         grp.pack(fill="x", anchor="n")
         rows = [
             ("LM Studio API URL", self.v_url, "Default: http://localhost:1234/v1"),
@@ -477,13 +741,24 @@ class App(tk.Tk):
         for i, (label, var, hint) in enumerate(rows):
             ttk.Label(grp, text=label).grid(row=i, column=0, sticky="w", pady=5)
             ttk.Entry(grp, textvariable=var, width=44).grid(row=i, column=1, padx=10, pady=5)
-            ttk.Label(grp, text=hint, foreground="#5a5a5a").grid(row=i, column=2, sticky="w")
+            ttk.Label(grp, text=hint, style="Muted.TLabel").grid(row=i, column=2, sticky="w")
+
+        theme_row = len(rows)
+        ttk.Label(grp, text="Appearance Theme").grid(row=theme_row, column=0, sticky="w", pady=5)
+        theme_cb = ttk.Combobox(
+            grp, textvariable=self.v_theme, values=["Light", "Dark", "System"],
+            state="readonly", width=41
+        )
+        theme_cb.grid(row=theme_row, column=1, padx=10, pady=5, sticky="w")
+        theme_cb.bind("<<ComboboxSelected>>", lambda _e: (self.apply_theme(self.v_theme.get()), self._save_cfg()))
+        ttk.Label(grp, text="Switch between Light, Dark, or OS System theme", style="Muted.TLabel").grid(row=theme_row, column=2, sticky="w")
+
         bf = ttk.Frame(grp)
-        bf.grid(row=len(rows), column=0, columnspan=3, sticky="w", pady=(12, 4))
+        bf.grid(row=theme_row + 1, column=0, columnspan=3, sticky="w", pady=(12, 4))
         ttk.Button(bf, text="Test Connection", command=self.test_connection).pack(side="left")
         ttk.Button(bf, text="Save Settings", command=self._save_cfg).pack(side="left", padx=8)
         self.conn_lbl = ttk.Label(grp, text="", wraplength=880)
-        self.conn_lbl.grid(row=len(rows) + 1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        self.conn_lbl.grid(row=theme_row + 2, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
     def _tab_cheats(self, nb):
         f = ttk.Frame(nb, padding=8)
@@ -571,10 +846,11 @@ class App(tk.Tk):
         c_btn_row.pack(fill="x")
         ttk.Button(c_btn_row, text="Copy Formula", command=self._copy_selected_formula).pack(side="left")
         ttk.Button(c_btn_row, text="Copy with Steps", command=self._copy_formula_with_steps).pack(side="left", padx=8)
-        ttk.Label(
+        self.cheat_hint_lbl = ttk.Label(
             c_btn_row, text="Double-click any row to copy formula syntax.",
-            foreground="#605e5c", font=("Segoe UI", 8)
-        ).pack(side="right")
+            foreground="#605e5c", font=(UI_FONT, 8)
+        )
+        self.cheat_hint_lbl.pack(side="right")
 
     def _refresh_cheats(self):
         if not hasattr(self, "cheat_tv"):
@@ -883,10 +1159,11 @@ class App(tk.Tk):
         win = tk.Toplevel(self)
         win.title(f"Columns & Types - {tname}")
         win.geometry("620x420")
+        self._style_popup(win)
         ttk.Label(
             win,
             text=f"{tname} ({len(df):,} rows x {len(df.columns)} cols) — Double-click a field to insert into question:",
-            font=("Segoe UI", 10, "bold"), padding=8
+            font=(UI_FONT, 10, "bold"), padding=8
         ).pack(anchor="w")
         tv = ttk.Treeview(win, columns=("field", "type", "unique"), show="headings")
         tv.heading("field", text="Exact Field Name")
@@ -917,8 +1194,9 @@ class App(tk.Tk):
         win = tk.Toplevel(self)
         win.title("Tableau Workbook Inspector (.twb / .twbx)")
         win.geometry("860x540")
-        txt = tk.Text(win, wrap="word", font=("Consolas", 10), padx=10, pady=10)
+        txt = tk.Text(win, wrap="word", font=(MONO_FONT, 10), padx=10, pady=10)
         txt.pack(fill="both", expand=True)
+        self._style_popup(win, [txt])
         lines = []
         for wb in wbs:
             lines.append("=" * 72)
@@ -950,6 +1228,17 @@ class App(tk.Tk):
         txt.insert("1.0", "\n".join(lines))
         txt.config(state="disabled")
 
+    def _style_popup(self, win, text_widgets=None):
+        p = self.palette
+        win.configure(background=p["bg"])
+        self._set_win_titlebar_dark(win, self.dark_mode)
+        for tw in (text_widgets or []):
+            tw.configure(
+                background=p["surface"], foreground=p["fg"], insertbackground=p["fg"],
+                selectbackground=p["select_bg"], selectforeground=p["select_fg"],
+                font=(MONO_FONT, 10)
+            )
+
     def _on_table_select(self, _event=None):
         sel_tables = self.selected_tables()
         if sel_tables:
@@ -959,7 +1248,7 @@ class App(tk.Tk):
 
     def _set_progress(self, frac, text):
         self.pbar["value"] = max(0.0, min(1.0, frac)) * 1000
-        self.status_lbl.config(text=text, foreground="#333")
+        self.status_lbl.config(text=text, foreground=self.palette["fg"])
 
     def _cfg(self):
         def num(v, d, lo, hi):
@@ -967,6 +1256,9 @@ class App(tk.Tk):
                 return max(lo, min(hi, int(float(v.get()))))
             except ValueError:
                 return d
+        theme_val = self.v_theme.get().strip().lower() if hasattr(self, "v_theme") else self.theme_var.get()
+        if theme_val not in ("light", "dark", "system"):
+            theme_val = "light"
         return {
             "base_url": self.v_url.get().strip().rstrip("/") or DEFAULT_CFG["base_url"],
             "model": self.v_model.get().strip() or "Auto-detect model",
@@ -974,6 +1266,7 @@ class App(tk.Tk):
             "max_tokens": num(self.v_max, 1800, 300, 8000),
             "facts_budget": num(self.v_facts, 9000, 3000, 24000),
             "timeout": num(self.v_to, 300, 30, 1800),
+            "theme": theme_val,
         }
 
     def _save_cfg(self):
@@ -982,7 +1275,7 @@ class App(tk.Tk):
             with open(CFG_PATH, "w", encoding="utf-8") as f:
                 json.dump(self.cfg, f)
             if hasattr(self, "conn_lbl"):
-                self.conn_lbl.config(text="Settings saved.", foreground="#177245")
+                self.conn_lbl.config(text="Settings saved.", foreground=self.palette["ok_fg"])
         except Exception:  # noqa: BLE001
             pass
 
@@ -1097,6 +1390,7 @@ class App(tk.Tk):
         win = tk.Toplevel(self)
         win.title(f"Preview - {name}")
         win.geometry("1050x580")
+        self._style_popup(win)
 
         # Top banner with metadata and cleaning summary
         meta = self.table_meta.get(name, {})
@@ -1108,14 +1402,14 @@ class App(tk.Tk):
         top_f = ttk.Frame(win, padding=8)
         top_f.pack(fill="x")
         ttk.Label(top_f, text=f"Table: {name}   ({len(self.all_tables[name]):,} rows x {len(self.all_tables[name].columns)} columns)",
-                  font=("Segoe UI", 11, "bold")).pack(anchor="w")
-        ttk.Label(top_f, text=src_info, foreground="#555").pack(anchor="w", pady=(2, 4))
+                  font=(UI_FONT, 11, "bold")).pack(anchor="w")
+        ttk.Label(top_f, text=src_info, style="Muted.TLabel").pack(anchor="w", pady=(2, 4))
 
         if report:
             rep_text = " • " + "  • ".join(report)
             is_cleaned = any(w in rep_text.lower() for w in ("skipped", "removed", "dropped", "parsed", "renamed"))
             ttk.Label(top_f, text=f"Cleaning applied:\n{rep_text}",
-                      foreground="#177245" if is_cleaned else "#444",
+                      foreground=self.palette["ok_fg"] if is_cleaned else self.palette["fg_muted"],
                       wraplength=1000).pack(anchor="w", pady=(0, 4))
 
         cols = [str(c) for c in df.columns][:30]
@@ -1140,12 +1434,13 @@ class App(tk.Tk):
 
         top = ttk.Frame(win, padding=8)
         top.pack(fill="x")
-        ttk.Label(top, text="Data Cleaning & Audit Report", font=("Segoe UI", 12, "bold")).pack(anchor="w")
+        ttk.Label(top, text="Data Cleaning & Audit Report", font=(UI_FONT, 12, "bold")).pack(anchor="w")
         ttk.Label(top, text="Every action performed to clean messy sheets, find headers, and format columns is recorded below.",
-                  foreground="#555").pack(anchor="w")
+                  style="Muted.TLabel").pack(anchor="w")
 
-        txt = tk.Text(win, wrap="word", font=("Consolas", 10), padx=8, pady=8)
+        txt = tk.Text(win, wrap="word", font=(MONO_FONT, 10), padx=8, pady=8)
         txt.pack(fill="both", expand=True, padx=8, pady=4)
+        self._style_popup(win, [txt])
 
         lines = []
         for name, report in self.cleaning_reports.items():
@@ -1283,14 +1578,17 @@ class App(tk.Tk):
         self.canvas.scan_dragto(event.x, event.y, gain=1)
 
     def _on_canvas_mousewheel(self, event):
-        # Ctrl + Wheel = zoom in/out; regular wheel = vertical scroll
-        if event.state & 0x0004:
+        # Ctrl/Cmd + Wheel = zoom in/out; regular wheel = vertical scroll (Windows +-120 and macOS +-1 safe)
+        if (event.state & 0x0004) or (sys.platform == "darwin" and (event.state & 0x0008)):
             if event.delta > 0:
                 self.zoom_in()
             else:
                 self.zoom_out()
         else:
-            self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            step = -1 if event.delta > 0 else 1
+            if abs(event.delta) >= 120:
+                step = int(-1 * (event.delta / 120))
+            self.canvas.yview_scroll(step, "units")
 
     def _on_canvas_resize(self, event):
         if self.is_fit_mode and self.current_model and self.current_model[0]:
@@ -1384,11 +1682,12 @@ class App(tk.Tk):
             c.yview_moveto(0)
 
         # Scaled fonts
-        title_font = ("Segoe UI", max(7, int(round(10 * scale))), "bold")
-        sub_font = ("Segoe UI", max(6, int(round(8 * scale))))
-        body_font = ("Segoe UI", max(6, int(round(9 * scale))))
-        rel_font = ("Segoe UI", max(6, int(round(8 * scale))))
-        badge_font = ("Segoe UI", max(6, int(round(7.5 * scale))), "bold")
+        p_theme = self.palette
+        title_font = (UI_FONT, max(7, int(round(10 * scale))), "bold")
+        sub_font = (UI_FONT, max(6, int(round(8 * scale))))
+        body_font = (UI_FONT, max(6, int(round(9 * scale))))
+        rel_font = (UI_FONT, max(6, int(round(8 * scale))))
+        badge_font = (UI_FONT, max(6, int(round(7.5 * scale))), "bold")
         head_h = max(18.0, 32.0 * scale)
 
         # Draw relationship lines and labels
@@ -1403,7 +1702,7 @@ class App(tk.Tk):
             line_w = max(1.5, 2.5 * scale)
 
             is_confirmed = p.get("Status") == "Confirmed" or p.get("Confidence", 1.0) >= 0.70
-            line_color = "#0067c0" if is_confirmed else "#9a5700"
+            line_color = p_theme["line_ok"] if is_confirmed else p_theme["line_warn"]
             dash_pattern = None if is_confirmed else (5, 3)
 
             if dash_pattern:
@@ -1437,13 +1736,13 @@ class App(tk.Tk):
             pill_hh = max(9 * scale, 13 * scale)
 
             if is_confirmed:
-                pill_bg = "#f3f7fc"
-                pill_outline = "#9ec5e8"
-                pill_txt_color = "#004578"
+                pill_bg = p_theme["pill_bg"]
+                pill_outline = p_theme["pill_outline"]
+                pill_txt_color = p_theme["pill_fg"]
             else:
-                pill_bg = "#fdf6eb"
-                pill_outline = "#e0b36a"
-                pill_txt_color = "#7a4400"
+                pill_bg = p_theme["pill_warn_bg"]
+                pill_outline = p_theme["pill_warn_outline"]
+                pill_txt_color = p_theme["pill_warn_fg"]
 
             c.create_rectangle(mid - pill_hw, ly - pill_hh, mid + pill_hw, ly + pill_hh,
                                fill=pill_bg, outline=pill_outline, width=max(1.0, 1.0 * scale))
@@ -1462,28 +1761,28 @@ class App(tk.Tk):
             is_bridge = n in junction_tables
 
             if is_union:
-                head_bg = "#fdf6eb"
-                head_text_color = "#7a4400"
-                border_color = "#c58b32"
+                head_bg = p_theme["union_bg"]
+                head_text_color = p_theme["union_fg"]
+                border_color = p_theme["union_border"]
                 badge = "[Union]"
             elif is_disc:
-                head_bg = "#f3f4f6"
-                head_text_color = "#4b5563"
-                border_color = "#b0b7c0"
+                head_bg = p_theme["disc_bg"]
+                head_text_color = p_theme["disc_fg"]
+                border_color = p_theme["disc_border"]
                 badge = "[Disconnected]"
             elif is_bridge:
-                head_bg = "#eef7ee"
-                head_text_color = "#107c10"
-                border_color = "#5ca65c"
+                head_bg = p_theme["bridge_bg"]
+                head_text_color = p_theme["bridge_fg"]
+                border_color = p_theme["bridge_border"]
                 badge = "[Bridge]"
             else:
-                head_bg = "#e8f1fa"
-                head_text_color = "#1b3a57"
-                border_color = "#9aa6b5"
+                head_bg = p_theme["card_head_bg"]
+                head_text_color = p_theme["card_head_fg"]
+                border_color = p_theme["card_border"]
                 badge = ""
 
             card_border_w = max(1.0, 1.0 * scale)
-            c.create_rectangle(x, y, x + cw, y + ch, fill="white", outline=border_color, width=card_border_w)
+            c.create_rectangle(x, y, x + cw, y + ch, fill=p_theme["card_bg"], outline=border_color, width=card_border_w)
             c.create_rectangle(x, y, x + cw, y + head_h, fill=head_bg, outline=border_color, width=card_border_w)
 
             # Header text & Badge
@@ -1496,7 +1795,7 @@ class App(tk.Tk):
             # Header subtitle: row & col counts
             c.create_text(x + 10 * scale, y + head_h + 12 * scale,
                           text=f"{len(df):,} rows - {len(df.columns)} columns", anchor="w",
-                          font=sub_font, fill="#5a6574")
+                          font=sub_font, fill=p_theme["card_sub"])
 
             # Field list
             fi_step = max(10 * scale, 15 * scale)
@@ -1510,7 +1809,7 @@ class App(tk.Tk):
                 bullet = "\u25c6 " if is_key else "\u2022 "
                 c.create_text(x + 10 * scale, fi_start_y + fi * fi_step,
                               text=bullet + str(col)[:32], anchor="w",
-                              font=body_font, fill="#177245" if is_key else "#303844")
+                              font=body_font, fill=p_theme["card_key"] if is_key else p_theme["card_field"])
 
             # Footer notice / key
             footer_y = y + ch - 10 * scale
@@ -1518,24 +1817,24 @@ class App(tk.Tk):
                 target = union_cand[n]
                 c.create_text(x + 10 * scale, footer_y,
                               text=f"Union with: {target[:20]}", anchor="w",
-                              font=sub_font, fill="#b45309")
+                              font=sub_font, fill=p_theme["warn_fg"])
             elif is_disc:
                 c.create_text(x + 10 * scale, footer_y,
                               text="No key match found", anchor="w",
-                              font=sub_font, fill="#6b7280")
+                              font=sub_font, fill=p_theme["card_sub"])
             elif is_bridge:
                 parents_str = ", ".join(junction_tables[n])
                 c.create_text(x + 10 * scale, footer_y,
                               text=f"Bridges: {parents_str[:22]}", anchor="w",
-                              font=sub_font, fill="#166534")
+                              font=sub_font, fill=p_theme["ok_fg"])
             elif len(df.columns) > max_fields:
                 c.create_text(x + 10 * scale, footer_y,
                               text=f"+ {len(df.columns) - max_fields} more fields", anchor="w",
-                              font=sub_font, fill="#697586")
+                              font=sub_font, fill=p_theme["card_sub"])
             elif key:
                 c.create_text(x + 10 * scale, footer_y,
                               text=f"\u25c6 key: {key[:24]}", anchor="w",
-                              font=sub_font, fill="#177245")
+                              font=sub_font, fill=p_theme["card_key"])
 
     # ------------------------------------------------------------------ settings
     def test_connection(self):
@@ -1661,7 +1960,7 @@ class App(tk.Tk):
     def _show_error(self, msg):
         self._finish_ui()
         self._set_progress(0, "Failed.")
-        self.status_lbl.config(foreground="#a80000")
+        self.status_lbl.config(foreground=self.palette["err_fg"])
         exam_formatter.append_assistant_message(self.ans_txt, f"Error: {msg}")
 
     def _show_result(self, state, facts, notes, question, model):
@@ -1693,10 +1992,10 @@ class App(tk.Tk):
 
         bad = engine.unverified_numbers(answer, facts, question)
         if bad:
-            self.check_lbl.config(foreground="#a80000", text="Unverified numbers in answer: "
+            self.check_lbl.config(foreground=self.palette["err_fg"], text="Unverified numbers in answer: "
                                   + ", ".join(f"{b:,.2f}" for b in bad) + ". Confirm in Tableau.")
         else:
-            self.check_lbl.config(foreground="#107c10", text="Verified: large numbers match pandas calculations."
+            self.check_lbl.config(foreground=self.palette["ok_fg"], text="Verified: large numbers match pandas calculations."
                                   + ("  Note: " + " ".join(notes) if notes else ""))
 
     def show_facts(self):
@@ -1706,10 +2005,11 @@ class App(tk.Tk):
         win = tk.Toplevel(self)
         win.title("Exact facts sent to the AI")
         win.geometry("900x600")
-        t = tk.Text(win, wrap="none", font=("Consolas", 10))
+        t = tk.Text(win, wrap="none", font=(MONO_FONT, 10))
         t.insert("1.0", self.last_facts)
         t.config(state="disabled")
         t.pack(fill="both", expand=True)
+        self._style_popup(win, [t])
 
 
 def main():
