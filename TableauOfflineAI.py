@@ -69,12 +69,18 @@ def read_table(path):
     return tables[0]["df"]
 
 
+def _resource_path(name):
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_NAME)
         self.geometry("1180x740")
         self.minsize(960, 600)
+        self._apply_window_icon()
         self._configure_styles()
         self.q = queue.Queue()
         self.all_tables = {}
@@ -97,6 +103,21 @@ class App(tk.Tk):
         self.bind("<Control-o>", lambda _e: self.add_files())
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._drain)
+
+    def _apply_window_icon(self):
+        try:
+            ico = _resource_path("app_icon.ico")
+            if os.path.exists(ico):
+                self.iconbitmap(default=ico)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            png = _resource_path("app_icon.png")
+            if os.path.exists(png):
+                self._icon_img = tk.PhotoImage(file=png)
+                self.iconphoto(True, self._icon_img)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _configure_styles(self):
         style = ttk.Style(self)
@@ -1692,9 +1713,10 @@ class App(tk.Tk):
 
 
 def main():
-    try:  # sharper text on high-DPI Windows screens
+    try:  # sharper text on high-DPI Windows screens & custom taskbar icon
         import ctypes
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Jdeep17.TableauOfflineAI.1.1.0")
     except Exception:  # noqa: BLE001
         pass
     try:
