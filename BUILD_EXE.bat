@@ -19,7 +19,7 @@ echo [1/3] Installing build tools (needs internet, one time)...
 %PY% -m pip install --upgrade pip >nul
 %PY% -m pip install --upgrade pandas numpy openpyxl xlrd pyinstaller pyinstaller-hooks-contrib || ( echo Install failed. & pause & exit /b 1 )
 echo [2/3] Building the app (2-5 minutes)...
-%PY% -m PyInstaller --noconfirm --clean --onefile --windowed --name TableauOfflineAI ^
+%PY% -m PyInstaller --noconfirm --clean --onefile --windowed --noupx --name TableauOfflineAI ^
   --icon app_icon.ico --version-file version_info.txt ^
   --add-data "app_icon.ico;." --add-data "app_icon.png;." ^
   --collect-submodules openpyxl --hidden-import xlrd ^
