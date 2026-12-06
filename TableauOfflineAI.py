@@ -96,23 +96,23 @@ LIGHT_PALETTE = {
 }
 
 DARK_PALETTE = {
-    "bg": "#181a1f",
-    "surface": "#1e2027",
-    "surface_alt": "#252830",
-    "border": "#323741",
-    "composer_border": "#3f4654",
+    "bg": "#1e1e1e",
+    "surface": "#252526",
+    "surface_alt": "#2d2d30",
+    "border": "#3e3e42",
+    "composer_border": "#46464a",
     "fg": "#e6edf3",
-    "fg_muted": "#9ca3af",
+    "fg_muted": "#a0a0a0",
     "accent": "#3b82f6",
-    "select_bg": "#2563eb",
+    "select_bg": "#0078d4",
     "select_fg": "#ffffff",
-    "canvas_bg": "#16181d",
-    "card_bg": "#21252d",
-    "card_head_bg": "#263244",
+    "canvas_bg": "#1a1a1c",
+    "card_bg": "#252526",
+    "card_head_bg": "#2b3648",
     "card_head_fg": "#dbeafe",
-    "card_border": "#3d4656",
-    "card_sub": "#9ca3af",
-    "card_field": "#d1d5db",
+    "card_border": "#454a54",
+    "card_sub": "#a0a0a0",
+    "card_field": "#d4d4d4",
     "card_key": "#4ade80",
     "line_ok": "#60a5fa",
     "line_warn": "#f59e0b",
@@ -128,14 +128,14 @@ DARK_PALETTE = {
     "union_bg": "#2d2417",
     "union_fg": "#fbbf24",
     "union_border": "#b45309",
-    "disc_bg": "#262932",
-    "disc_fg": "#9ca3af",
-    "disc_border": "#4b5563",
+    "disc_bg": "#2a2a2e",
+    "disc_fg": "#a0a0a0",
+    "disc_border": "#525258",
     "bridge_bg": "#182b20",
     "bridge_fg": "#4ade80",
     "bridge_border": "#22c55e",
-    "menu_bg": "#202229",
-    "menu_fg": "#e6edf3",
+    "menu_bg": "#252526",
+    "menu_fg": "#e6e6e6",
 }
 
 
@@ -566,40 +566,104 @@ class App(tk.Tk):
                     continue
 
         p = DARK_PALETTE if dark else LIGHT_PALETTE
-        style.configure(".", font=(UI_FONT, 9), background=p["bg"], foreground=p["fg"])
+        try:
+            self.option_add("*TCombobox*Listbox.background", p["surface"])
+            self.option_add("*TCombobox*Listbox.foreground", p["fg"])
+            self.option_add("*TCombobox*Listbox.selectBackground", p["select_bg"])
+            self.option_add("*TCombobox*Listbox.selectForeground", p["select_fg"])
+        except tk.TclError:
+            pass
+
+        style.configure(
+            ".", font=(UI_FONT, 9), background=p["bg"], foreground=p["fg"],
+            bordercolor=p["border"], lightcolor=p["border"], darkcolor=p["border"],
+            troughcolor=p["bg"], focuscolor=p["border"]
+        )
         style.configure("TFrame", background=p["bg"])
-        style.configure("TLabelframe", background=p["bg"], foreground=p["fg"], bordercolor=p["border"])
+        style.configure("TLabelframe", background=p["bg"], foreground=p["fg"],
+                        bordercolor=p["border"], lightcolor=p["border"], darkcolor=p["border"])
         style.configure("TLabelframe.Label", font=(UI_FONT, 9, "bold"), background=p["bg"], foreground=p["fg"])
         style.configure("TLabel", font=(UI_FONT, 9), background=p["bg"], foreground=p["fg"])
         style.configure("Muted.TLabel", font=(UI_FONT, 9), background=p["bg"], foreground=p["fg_muted"])
         style.configure("Status.TLabel", font=(UI_FONT, 9), background=p["bg"], foreground=p["fg"])
         style.configure("TCheckbutton", background=p["bg"], foreground=p["fg"], font=(UI_FONT, 9))
         style.configure("TButton", font=(UI_FONT, 9), padding=(8, 4))
-        style.configure("TNotebook", background=p["bg"], bordercolor=p["border"])
+        style.configure("TNotebook", background=p["bg"], bordercolor=p["border"],
+                        lightcolor=p["border"], darkcolor=p["border"])
         style.configure("TNotebook.Tab", font=(UI_FONT, 9), padding=(12, 5))
         style.configure("Treeview", font=(UI_FONT, 9), rowheight=24,
-                        background=p["surface"], fieldbackground=p["surface"], foreground=p["fg"])
+                        background=p["surface"], fieldbackground=p["surface"], foreground=p["fg"],
+                        bordercolor=p["border"], lightcolor=p["border"], darkcolor=p["border"])
         style.configure("Treeview.Heading", font=(UI_FONT, 9, "bold"))
         style.configure("TSeparator", background=p["border"])
 
         if dark:
-            style.configure("TButton", background=p["surface_alt"], foreground=p["fg"], bordercolor=p["border"])
-            style.map("TButton", background=[("active", "#323741"), ("disabled", p["bg"])],
-                      foreground=[("disabled", "#6b7280")])
-            style.configure("TEntry", fieldbackground=p["surface"], foreground=p["fg"],
-                            insertcolor=p["fg"], bordercolor=p["border"])
-            style.configure("TCombobox", fieldbackground=p["surface"], background=p["surface_alt"],
-                            foreground=p["fg"], arrowcolor=p["fg"], bordercolor=p["border"])
-            style.map("TCombobox", fieldbackground=[("readonly", p["surface"])],
-                      foreground=[("readonly", p["fg"])])
-            style.configure("TNotebook.Tab", background=p["surface_alt"], foreground=p["fg_muted"])
-            style.map("TNotebook.Tab", background=[("selected", p["bg"])], foreground=[("selected", p["fg"])])
-            style.configure("Treeview.Heading", background=p["surface_alt"], foreground=p["fg"],
-                            bordercolor=p["border"])
+            style.configure(
+                "TButton", background=p["surface_alt"], foreground=p["fg"],
+                bordercolor=p["border"], lightcolor=p["surface_alt"], darkcolor=p["surface_alt"],
+                focuscolor=p["border"], relief="flat", borderwidth=1
+            )
+            style.map("TButton",
+                      background=[("active", "#38383c"), ("pressed", "#44444a"), ("disabled", p["bg"])],
+                      foreground=[("disabled", "#6e6e73")],
+                      bordercolor=[("active", "#55555c")])
+            style.configure(
+                "TEntry", fieldbackground=p["surface"], foreground=p["fg"],
+                insertcolor=p["fg"], bordercolor=p["border"],
+                lightcolor=p["border"], darkcolor=p["border"],
+                selectbackground=p["select_bg"], selectforeground=p["select_fg"]
+            )
+            style.map("TEntry", bordercolor=[("focus", p["accent"])])
+            style.configure(
+                "TCombobox", fieldbackground=p["surface"], background=p["surface_alt"],
+                foreground=p["fg"], arrowcolor=p["fg_muted"], bordercolor=p["border"],
+                lightcolor=p["border"], darkcolor=p["border"],
+                selectbackground=p["surface"], selectforeground=p["fg"], padding=(6, 4)
+            )
+            style.map("TCombobox",
+                      fieldbackground=[("readonly", p["surface"])],
+                      foreground=[("readonly", p["fg"])],
+                      selectbackground=[("readonly", p["surface"])],
+                      selectforeground=[("readonly", p["fg"])],
+                      bordercolor=[("focus", p["accent"])])
+            style.configure(
+                "TNotebook.Tab", background=p["surface_alt"], foreground=p["fg_muted"],
+                bordercolor=p["border"], lightcolor=p["surface_alt"], darkcolor=p["surface_alt"],
+                focuscolor=p["surface_alt"]
+            )
+            style.map("TNotebook.Tab",
+                      background=[("selected", p["bg"]), ("active", "#333337")],
+                      foreground=[("selected", p["fg"]), ("active", p["fg"])],
+                      lightcolor=[("selected", p["border"])],
+                      darkcolor=[("selected", p["border"])])
+            style.configure(
+                "Treeview.Heading", background=p["surface_alt"], foreground=p["fg"],
+                bordercolor=p["border"], lightcolor=p["surface_alt"], darkcolor=p["surface_alt"],
+                relief="flat"
+            )
+            style.map("Treeview.Heading", background=[("active", "#38383c")])
             style.map("Treeview", background=[("selected", p["select_bg"])], foreground=[("selected", p["select_fg"])])
-            style.map("TCheckbutton", background=[("active", p["bg"])], foreground=[("active", p["fg"])])
+            style.configure(
+                "TCheckbutton", indicatorbackground=p["surface"], indicatorforeground=p["fg"],
+                bordercolor=p["border"], lightcolor=p["border"], darkcolor=p["border"],
+                focuscolor=p["bg"]
+            )
+            style.map("TCheckbutton", background=[("active", p["bg"])], foreground=[("active", p["fg"])],
+                      indicatorbackground=[("selected", p["accent"])], indicatorforeground=[("selected", "#ffffff")])
+            for sb_style in ("Vertical.TScrollbar", "Horizontal.TScrollbar", "TScrollbar"):
+                style.configure(
+                    sb_style, troughcolor=p["surface"], background="#3c3c40",
+                    bordercolor=p["surface"], lightcolor="#3c3c40", darkcolor="#3c3c40",
+                    arrowcolor=p["fg_muted"], gripcount=0, relief="flat"
+                )
+                style.map(sb_style, background=[("active", "#525258"), ("pressed", "#65656c")])
+            style.configure(
+                "Horizontal.TProgressbar", troughcolor=p["surface"], background=p["accent"],
+                bordercolor=p["border"], lightcolor=p["accent"], darkcolor=p["accent"]
+            )
             style.configure("TPanedwindow", background=p["bg"])
-            style.configure("Sash", sashthickness=4, sashrelief="flat")
+            style.configure("Sash", sashthickness=5, sashrelief="flat", gripcount=0,
+                            background=p["bg"], bordercolor=p["bg"], lightcolor=p["bg"], darkcolor=p["bg"])
 
     def apply_theme(self, mode="light"):
         mode_norm = (mode or "light").strip().lower()
@@ -621,25 +685,46 @@ class App(tk.Tk):
         self._configure_styles(dark=is_dark)
         self._set_win_titlebar_dark(self, is_dark)
 
-        # Update standard Tk widgets that ttk.Style does not touch
+        # Update top menu bar (Windows/Linux custom bar + all popup menus)
+        if hasattr(self, "menubar_bar"):
+            self.menubar_bar.configure(background=p["menu_bg"])
+        if hasattr(self, "menubar_sep"):
+            self.menubar_sep.configure(background=p["border"])
+        for mb in getattr(self, "_menubuttons", []):
+            try:
+                mb.configure(
+                    background=p["menu_bg"], foreground=p["menu_fg"],
+                    activebackground=p["surface_alt"], activeforeground=p["fg"]
+                )
+            except tk.TclError:
+                pass
         for menu in getattr(self, "_menus", []):
             try:
-                menu.configure(background=p["menu_bg"], foreground=p["menu_fg"],
-                               activebackground=p["select_bg"], activeforeground=p["select_fg"])
+                menu.configure(
+                    background=p["menu_bg"], foreground=p["menu_fg"],
+                    activebackground=p["select_bg"], activeforeground=p["select_fg"],
+                    activeborderwidth=0
+                )
             except tk.TclError:
                 pass
 
         if hasattr(self, "tbl_list"):
-            self.tbl_list.configure(background=p["surface"], foreground=p["fg"],
-                                    selectbackground=p["select_bg"], selectforeground=p["select_fg"])
+            self.tbl_list.configure(
+                background=p["surface"], foreground=p["fg"],
+                selectbackground=p["select_bg"], selectforeground=p["select_fg"],
+                highlightbackground=p["border"], highlightcolor=p["accent"]
+            )
         if hasattr(self, "canvas"):
             self.canvas.configure(background=p["canvas_bg"], highlightbackground=p["border"])
         for tw_name in ("guide_txt", "q_txt", "ans_txt", "cf_box", "hw_guide_txt"):
             tw = getattr(self, tw_name, None)
             if tw is not None:
                 bg = p["surface_alt"] if tw_name == "cf_box" else p["surface"]
-                tw.configure(background=bg, foreground=p["fg"], insertbackground=p["fg"],
-                             selectbackground=p["select_bg"], selectforeground=p["select_fg"])
+                tw.configure(
+                    background=bg, foreground=p["fg"], insertbackground=p["fg"],
+                    selectbackground=p["select_bg"], selectforeground=p["select_fg"],
+                    highlightbackground=p["border"], highlightcolor=p["accent"]
+                )
         if hasattr(self, "hw_guide_txt"):
             self._configure_hw_guide_tags(is_dark)
         if hasattr(self, "ans_txt"):
@@ -654,15 +739,21 @@ class App(tk.Tk):
             self.composer_hint.configure(background=p["surface_alt"], foreground=p["fg_muted"])
         if hasattr(self, "text_cont"):
             self.text_cont.configure(background=p["surface"], highlightbackground=p["border"])
-        for lbl_name in ("load_lbl", "zoom_lbl", "metrics_lbl", "schema_hint_lbl", "cheat_hint_lbl", "cheat_active_tbl_lbl"):
+        for lbl_name in ("load_lbl", "zoom_lbl", "metrics_lbl", "schema_hint_lbl", "cheat_hint_lbl", "cheat_active_tbl_lbl", "model_lbl", "schema_sum_lbl"):
             lbl = getattr(self, lbl_name, None)
             if lbl is not None:
                 lbl.configure(foreground=p["fg_muted"])
+        if hasattr(self, "status_lbl"):
+            self.status_lbl.configure(foreground=p["fg"])
         if hasattr(self, "cf_name_lbl"):
             self.cf_name_lbl.configure(foreground=p["fg"])
         if hasattr(self, "model_warn_bar") and hasattr(self, "model_warn_lbl"):
             self.model_warn_bar.configure(background=p["pill_warn_bg"], highlightbackground=p["pill_warn_outline"])
             self.model_warn_lbl.configure(background=p["pill_warn_bg"], foreground=p["pill_warn_fg"])
+        if hasattr(self, "cheat_tv"):
+            self._refresh_cheats()
+        if hasattr(self, "schema_tv"):
+            self._refresh_schema_summary()
         if hasattr(self, "current_model") and self.current_model and self.current_model[0]:
             self._render_current_model()
 
@@ -725,7 +816,24 @@ class App(tk.Tk):
         menubar.add_cascade(label="Help", menu=help_menu)
 
         self._menus = [menubar, file_menu, edit_menu, view_menu, theme_sub, help_menu]
-        self.config(menu=menubar)
+        self._menubuttons = []
+        if sys.platform == "darwin":
+            self.config(menu=menubar)
+        else:
+            self.menubar_bar = tk.Frame(self, background=self.palette["menu_bg"], height=26)
+            self.menubar_bar.pack(side="top", fill="x")
+            for label, sub in (("File", file_menu), ("Edit", edit_menu), ("View", view_menu), ("Help", help_menu)):
+                mb = tk.Menubutton(
+                    self.menubar_bar, text=label, menu=sub,
+                    font=(UI_FONT, 9), relief="flat", borderwidth=0, highlightthickness=0,
+                    padx=9, pady=4,
+                    background=self.palette["menu_bg"], foreground=self.palette["menu_fg"],
+                    activebackground=self.palette["surface_alt"], activeforeground=self.palette["fg"]
+                )
+                mb.pack(side="left")
+                self._menubuttons.append(mb)
+            self.menubar_sep = tk.Frame(self, background=self.palette["border"], height=1)
+            self.menubar_sep.pack(side="top", fill="x")
 
     def report_callback_exception(self, exc, val, tb):
         """Show (and log) any error inside a button/callback instead of failing silently."""
@@ -787,8 +895,9 @@ class App(tk.Tk):
         list_frame.pack(fill="both", expand=True)
         self.tbl_list = tk.Listbox(
             list_frame, selectmode=tk.EXTENDED, exportselection=False, width=30, height=18,
-            font=("Segoe UI", 9), relief="solid", borderwidth=1, highlightthickness=0,
-            selectbackground="#0078d4", selectforeground="#ffffff"
+            font=(UI_FONT, 9), relief="flat", borderwidth=0, highlightthickness=1,
+            highlightbackground=self.palette["border"], highlightcolor=self.palette["accent"],
+            selectbackground=self.palette["select_bg"], selectforeground=self.palette["select_fg"]
         )
         tbl_sb = ttk.Scrollbar(list_frame, orient="vertical", command=self.tbl_list.yview)
         self.tbl_list.configure(yscrollcommand=tbl_sb.set)
@@ -866,8 +975,11 @@ class App(tk.Tk):
             font=(UI_FONT, 9), padx=8, pady=5
         )
         self.model_warn_lbl.pack(fill="x", expand=True)
-        self.guide_txt = tk.Text(gf, height=8, wrap="word", font=("Consolas", 9),
-                                 relief="solid", borderwidth=1, highlightthickness=0)
+        self.guide_txt = tk.Text(
+            gf, height=8, wrap="word", font=(MONO_FONT, 9),
+            relief="flat", borderwidth=0, highlightthickness=1,
+            highlightbackground=self.palette["border"], highlightcolor=self.palette["accent"]
+        )
         self.guide_txt.pack(fill="both", expand=True)
         bf = ttk.Frame(gf)
         bf.pack(fill="x", pady=(6, 0))
@@ -1067,7 +1179,11 @@ class App(tk.Tk):
             state="readonly", width=41
         )
         theme_cb.grid(row=theme_row, column=1, padx=10, pady=5, sticky="w")
-        theme_cb.bind("<<ComboboxSelected>>", lambda _e: (self.apply_theme(self.v_theme.get()), self._save_cfg()))
+        theme_cb.bind("<<ComboboxSelected>>", lambda _e: (
+            self.apply_theme(self.v_theme.get()),
+            self._save_cfg(),
+            self.after_idle(theme_cb.selection_clear)
+        ))
         ttk.Label(grp, text="Switch between Light, Dark, or OS System theme", style="Muted.TLabel").grid(row=theme_row, column=2, sticky="w")
 
         bf = ttk.Frame(grp)
@@ -1089,7 +1205,10 @@ class App(tk.Tk):
         ttk.Label(hw_top, text="Hardware Profile:").pack(side="left")
         hw_cb = ttk.Combobox(hw_top, textvariable=self.v_hw_tier, values=self.hw_tier_labels, state="readonly", width=52)
         hw_cb.pack(side="left", padx=(6, 8))
-        hw_cb.bind("<<ComboboxSelected>>", lambda _e: self._render_hw_guide())
+        hw_cb.bind("<<ComboboxSelected>>", lambda _e: (
+            self._render_hw_guide(),
+            self.after_idle(hw_cb.selection_clear)
+        ))
         ttk.Button(hw_top, text="Re-Detect PC/Mac", command=self._detect_hw_async).pack(side="left")
         ttk.Button(hw_top, text="Apply App Preset", command=self._apply_hw_preset).pack(side="left", padx=6)
         ttk.Button(hw_top, text="Copy Guide", command=lambda: self._copy(self.hw_guide_txt.get("1.0", "end"))).pack(side="left")
@@ -1101,7 +1220,9 @@ class App(tk.Tk):
         hw_txt_wrap.pack(fill="both", expand=True)
         self.hw_guide_txt = tk.Text(
             hw_txt_wrap, wrap="word", height=12, font=(MONO_FONT, 9),
-            relief="solid", borderwidth=1, highlightthickness=0, padx=10, pady=8, state="disabled"
+            relief="flat", borderwidth=0, highlightthickness=1,
+            highlightbackground=self.palette["border"], highlightcolor=self.palette["accent"],
+            padx=10, pady=8, state="disabled"
         )
         hw_sb = ttk.Scrollbar(hw_txt_wrap, orient="vertical", command=self.hw_guide_txt.yview)
         self.hw_guide_txt.configure(yscrollcommand=hw_sb.set)
@@ -1264,9 +1385,11 @@ class App(tk.Tk):
         self.cf_name_lbl.pack(anchor="w")
 
         self.cf_box = tk.Text(
-            card, height=2, wrap="none", font=("Consolas", 10, "bold"),
-            background="#f5f5f5", foreground="#1f2328", relief="solid", borderwidth=1,
-            highlightthickness=0, padx=8, pady=4
+            card, height=2, wrap="none", font=(MONO_FONT, 10, "bold"),
+            background=self.palette["surface_alt"], foreground=self.palette["fg"],
+            relief="flat", borderwidth=0, highlightthickness=1,
+            highlightbackground=self.palette["border"], highlightcolor=self.palette["accent"],
+            padx=8, pady=4
         )
         self.cf_box.pack(fill="x", pady=(4, 4))
 
@@ -1297,12 +1420,12 @@ class App(tk.Tk):
         active_tbl_names = list(sel_tables.keys())
         if active_tbl_names:
             tbl_str = ", ".join(active_tbl_names[:2])
-            self.cheat_active_tbl_lbl.config(text=f"Active Table: {tbl_str}", foreground="#15803d")
+            self.cheat_active_tbl_lbl.config(text=f"Active Table: {tbl_str}", foreground=self.palette["ok_fg"])
             for df in sel_tables.values():
                 for c in df.columns:
                     active_cols.add(str(c))
         else:
-            self.cheat_active_tbl_lbl.config(text="Active dataset: None (Select table on left)", foreground="#64748b")
+            self.cheat_active_tbl_lbl.config(text="Active dataset: None (Select table on left)", foreground=self.palette["fg_muted"])
 
         for item in self.cheat_tv.get_children():
             self.cheat_tv.delete(item)
@@ -1354,7 +1477,9 @@ class App(tk.Tk):
         self.cf_box.insert("1.0", item["formula"])
         self.cf_purpose_lbl.config(text=f"Purpose: {item['purpose']}")
 
-        fg = "#107c10" if status_badge.startswith("Ready") else ("#8a4b00" if status_badge.startswith("Needs") else "#005a9e")
+        fg = self.palette["ok_fg"] if status_badge.startswith("Ready") else (
+            self.palette["warn_fg"] if status_badge.startswith("Needs") else self.palette["accent"]
+        )
         self.cf_status_lbl.config(text=f"Dataset Compatibility: {status_badge}", foreground=fg)
 
     def _copy_selected_formula(self):
@@ -1370,7 +1495,7 @@ class App(tk.Tk):
 
         if formula:
             self._copy(formula)
-            self.status_lbl.config(text=f"Copied '{name}' formula to clipboard.", foreground="#15803d")
+            self.status_lbl.config(text=f"Copied '{name}' formula to clipboard.", foreground=self.palette["ok_fg"])
         else:
             messagebox.showinfo(APP_NAME, "Select a formula in the table first.")
 
@@ -1396,7 +1521,7 @@ class App(tk.Tk):
             if item.get("compute_using"):
                 text += f"\nTABLE CALCULATION CONFIGURATION:\n• {item['compute_using']}\n"
             self._copy(text)
-            self.status_lbl.config(text=f"Copied '{item['name']}' with step-by-step instructions.", foreground="#15803d")
+            self.status_lbl.config(text=f"Copied '{item['name']}' with step-by-step instructions.", foreground=self.palette["ok_fg"])
         elif hasattr(self, "cf_box") and self.cf_box.get("1.0", "end").strip():
             self._copy(self.cf_box.get("1.0", "end").strip())
         else:
@@ -1411,7 +1536,7 @@ class App(tk.Tk):
             self.clipboard_append(text)
             self.update_idletasks()
             self.update()  # Critical for Windows Tkinter clipboard commit
-            self.status_lbl.config(text="Copied to clipboard.", foreground="#15803d")
+            self.status_lbl.config(text="Copied to clipboard.", foreground=self.palette["ok_fg"])
         except Exception:  # noqa: BLE001
             pass
 
@@ -1452,7 +1577,7 @@ class App(tk.Tk):
         steps = exam_formatter.extract_steps(raw)
         if steps:
             self._copy(steps)
-            self.status_lbl.config(text=f"Copied {len(steps.splitlines())} steps to clipboard.", foreground="#15803d")
+            self.status_lbl.config(text=f"Copied {len(steps.splitlines())} steps to clipboard.", foreground=self.palette["ok_fg"])
         else:
             messagebox.showinfo(APP_NAME, "No numbered steps found in the latest answer yet.")
 
@@ -1462,7 +1587,7 @@ class App(tk.Tk):
             sel = self.ans_txt.get("sel.first", "sel.last").strip()
             if sel:
                 self._copy(sel)
-                self.status_lbl.config(text="Copied highlighted text to clipboard.", foreground="#15803d")
+                self.status_lbl.config(text="Copied highlighted text to clipboard.", foreground=self.palette["ok_fg"])
                 return
         except tk.TclError:
             pass
@@ -1480,7 +1605,7 @@ class App(tk.Tk):
         formula = exam_formatter.extract_formula(raw)
         if formula:
             self._copy(formula)
-            self.status_lbl.config(text=f"Copied formula to clipboard: {formula[:35]}...", foreground="#15803d")
+            self.status_lbl.config(text=f"Copied formula to clipboard: {formula[:35]}...", foreground=self.palette["ok_fg"])
         else:
             messagebox.showinfo(
                 APP_NAME,
@@ -1499,7 +1624,7 @@ class App(tk.Tk):
         self.ans_txt.config(state="disabled")
         self.check_lbl.config(text="")
         self.metrics_lbl.config(text="")
-        self.status_lbl.config(text="Conversation cleared. Ready.", foreground="#107c10")
+        self.status_lbl.config(text="Conversation cleared. Ready.", foreground=self.palette["ok_fg"])
 
     def save_chat(self):
         """Export full conversation transcript to a text or markdown file."""
@@ -1554,7 +1679,7 @@ class App(tk.Tk):
         if not sel_tables:
             self.schema_sum_lbl.config(
                 text="No tables selected. Add CSV, Excel, or .twb/.twbx files on the left.",
-                foreground="#475569"
+                foreground=self.palette["fg_muted"]
             )
             self.wb_inspect_btn.config(state="disabled")
             return
@@ -1568,7 +1693,7 @@ class App(tk.Tk):
 
         self.schema_sum_lbl.config(
             text=f"{len(rows)} table(s) ready | {join_count} detected join(s) | {total_rows:,} total rows{wb_note}",
-            foreground="#15803d"
+            foreground=self.palette["ok_fg"]
         )
         self.wb_inspect_btn.config(state="normal" if wbs else "disabled")
 
@@ -1725,7 +1850,7 @@ class App(tk.Tk):
             ])
         if not paths:
             return
-        self.load_lbl.config(text=f"Loading {len(paths)} file(s)...", foreground="#555")
+        self.load_lbl.config(text=f"Loading {len(paths)} file(s)...", foreground=self.palette["fg_muted"])
         threading.Thread(target=self._load_worker, args=(list(paths),), daemon=True).start()
 
     def _load_worker(self, paths):
@@ -1787,7 +1912,7 @@ class App(tk.Tk):
             self._auto_model(sel_tables)
             self.model_lbl.config(
                 text=f"{len(sel_tables)} table(s) loaded. Relationships mapped automatically.",
-                foreground="#15803d"
+                foreground=self.palette["ok_fg"]
             )
         self._refresh_schema_summary()
         self._refresh_cheats()
@@ -1936,13 +2061,13 @@ class App(tk.Tk):
         if not tables:
             messagebox.showinfo(APP_NAME, "Add files and select at least one table first.")
             return
-        self.model_lbl.config(text="Building schema & drag guide...", foreground="#555")
+        self.model_lbl.config(text="Building schema & drag guide...", foreground=self.palette["fg_muted"])
         try:
             pairs, tree = self._ensure_model(tables)
             self._show_model(tables, pairs, tree)
             self.model_lbl.config(
                 text=f"Schema ready: {len(tree)} relationship(s) mapped.",
-                foreground="#107c10"
+                foreground=self.palette["ok_fg"]
             )
         except Exception as e:  # noqa: BLE001
             messagebox.showerror(APP_NAME, f"Could not generate schema:\n{e}")
@@ -2415,17 +2540,17 @@ class App(tk.Tk):
     # ------------------------------------------------------------------ settings
     def test_connection(self):
         cfg = self._cfg()
-        self.conn_lbl.config(text="Testing...", foreground="#555")
+        self.conn_lbl.config(text="Testing...", foreground=self.palette["fg_muted"])
 
         def work():
             try:
                 models = llm.get_models(cfg["base_url"], cfg["api_key"])
                 if models:
-                    msg, col = "Connected. Loaded model(s): " + ", ".join(models), "#177245"
+                    msg, col = "Connected. Loaded model(s): " + ", ".join(models), self.palette["ok_fg"]
                 else:
-                    msg, col = "Connected, but no model is loaded. Load one in LM Studio.", "#a06000"
+                    msg, col = "Connected, but no model is loaded. Load one in LM Studio.", self.palette["warn_fg"]
             except Exception as e:  # noqa: BLE001
-                msg, col = f"Could not reach LM Studio: {e}", "#b00020"
+                msg, col = f"Could not reach LM Studio: {e}", self.palette["err_fg"]
             self.post(lambda: self.conn_lbl.config(text=msg, foreground=col))
         threading.Thread(target=work, daemon=True).start()
 

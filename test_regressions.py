@@ -571,6 +571,9 @@ class TestRegressions(unittest.TestCase):
             self.assertEqual(app.ans_txt.cget("background"), app_mod.DARK_PALETTE["surface"])
             self.assertEqual(app.q_txt.cget("background"), app_mod.DARK_PALETTE["surface"])
             self.assertEqual(app.canvas.cget("background"), app_mod.DARK_PALETTE["canvas_bg"])
+            self.assertEqual(app.tbl_list.cget("background"), app_mod.DARK_PALETTE["surface"])
+            if hasattr(app, "menubar_bar"):
+                self.assertEqual(app.menubar_bar.cget("background"), app_mod.DARK_PALETTE["menu_bg"])
             self.assertTrue(getattr(app.ans_txt, "_exam_dark_mode", False))
             self.assertEqual(app.ans_txt.tag_cget("base", "foreground"), "#e6edf3")
 
